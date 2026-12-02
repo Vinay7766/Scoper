@@ -32,14 +32,17 @@ PLUGIN_MARKERS = (
 
 STOPWORDS = frozenset(
     {
-        "a", "about", "all", "an", "and", "any", "are", "as", "at", "available",
-        "be", "but", "by", "can", "do", "does", "each", "even", "every", "for",
-        "from", "get", "has", "have", "how", "if", "in", "into", "is", "it",
-        "its", "more", "need", "needs", "new", "no", "not", "of", "on", "one",
-        "only", "or", "other", "out", "set", "should", "so", "some", "such",
-        "than", "that", "the", "then", "there", "these", "they", "this", "to",
-        "use", "used", "using", "vs", "was", "were", "what", "when", "which",
-        "will", "with", "without", "would", "you", "your",
+        "a", "about", "all", "an", "and", "any", "app", "apps", "are", "as",
+        "at", "available", "be", "build", "but", "by", "can", "code", "create",
+        "data", "default", "do", "does", "each", "even", "every", "file",
+        "files", "for", "from", "get", "has", "have", "help", "how", "if", "in",
+        "into", "is", "it", "its", "json", "make", "more", "need", "needs",
+        "new", "no", "not", "of", "on", "one", "only", "or", "other", "out",
+        "project", "projects", "run", "set", "setup", "should", "so", "some",
+        "such", "than", "that", "the", "then", "there", "these", "they", "this",
+        "to", "tool", "tools", "update", "use", "used", "using", "user",
+        "users", "vs", "was", "were", "what", "when", "which", "will", "with",
+        "without", "work", "would", "write", "you", "your",
     }
 )
 
@@ -187,16 +190,29 @@ def _parse_yaml_frontmatter(text: str) -> Dict[str, str]:
     return fields
 
 
+def _one_line_summary(text: str, max_chars: int = 160) -> str:
+    """Return a concise single-line summary for BM25 indexing without body bloat."""
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return ""
+    first_sentence = re.split(r"(?<=[.!?])\s+", cleaned, maxsplit=1)[0]
+    return first_sentence[:max_chars]
+
+
 def parse_skill_metadata(skill_dir: Path) -> CatalogItem:
-    """Parse a skill directory's `SKILL.md` frontmatter and fallback body."""
+    """Parse a skill directory's `SKILL.md` frontmatter and fallback 1-line summary."""
     skill_md = skill_dir / "SKILL.md"
     raw = skill_md.read_text(encoding="utf-8", errors="ignore")
     fm = _parse_yaml_frontmatter(raw)
     name = fm.get("name") or skill_dir.name
     description = fm.get("description", "")
     if not description:
-        body_lines = [ln.strip("# ").strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("---")]
-        description = " ".join(body_lines[:3])
+        body_lines = [
+            ln.strip()
+            for ln in raw.splitlines()
+            if ln.strip() and not ln.strip().startswith(("---", "#"))
+        ]
+        description = _one_line_summary(body_lines[0]) if body_lines else ""
     searchable = f"{skill_dir.name} {name} {description}".strip()
     return CatalogItem(
         kind="skill",
@@ -209,7 +225,7 @@ def parse_skill_metadata(skill_dir: Path) -> CatalogItem:
 
 
 def parse_plugin_metadata(plugin_dir: Path) -> CatalogItem:
-    """Parse a plugin manifest and aggregate bundled `skills/*/SKILL.md` metadata."""
+    """Parse a plugin manifest and aggregate bundled skill names + 1-line descriptions."""
     manifest_path = _find_plugin_manifest(plugin_dir)
     name = plugin_dir.name
     description = ""
@@ -217,7 +233,7 @@ def parse_plugin_metadata(plugin_dir: Path) -> CatalogItem:
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8", errors="ignore"))
             name = str(data.get("name") or plugin_dir.name)
-            description = str(data.get("description") or "")
+            description = _one_line_summary(str(data.get("description") or ""))
         except json.JSONDecodeError:
             pass
 
@@ -225,7 +241,8 @@ def parse_plugin_metadata(plugin_dir: Path) -> CatalogItem:
     bundled_skills_dir = plugin_dir / "skills"
     if bundled_skills_dir.is_dir():
         for skill_item in load_skill_catalog(bundled_skills_dir):
-            bundled_parts.append(f"{skill_item.name} {skill_item.description}")
+            short_desc = _one_line_summary(skill_item.description)
+            bundled_parts.append(f"{skill_item.name} {short_desc}".strip())
 
     searchable = " ".join(part for part in (plugin_dir.name, name, description, *bundled_parts) if part).strip()
     return CatalogItem(
@@ -643,17 +660,80 @@ def _extract_text_manifest_tokens(path: Path) -> List[str]:
     return tokenize(path.read_text(encoding="utf-8", errors="ignore"))
 
 
+IGNORED_PROJECT_DIRS = frozenset(
+    {
+        ".agents", ".dart_tool", ".git", ".gradle", ".idea", ".next", ".venv",
+        ".vscode", "__pycache__", "build", "dist", "node_modules", "target", "venv",
+    }
+)
+
+EXTENSION_LANGUAGE_TOKENS = {
+    ".dart": "dart",
+    ".go": "go",
+    ".java": "java",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".py": "python",
+    ".rs": "rust",
+    ".swift": "swift",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+}
+
+
+def _scan_codebase_structure(project_dir: Path, max_depth: int = 3) -> Tuple[List[str], List[str]]:
+    """Collect top-level directory tokens and detected language tokens from file extensions."""
+    dir_tokens: List[str] = []
+    lang_set: Set[str] = set()
+
+    if not project_dir.is_dir():
+        return dir_tokens, []
+
+    for entry in sorted(project_dir.iterdir(), key=lambda p: p.name.lower()):
+        if entry.is_dir() and entry.name not in IGNORED_PROJECT_DIRS and not entry.name.startswith("."):
+            dir_tokens.extend(tokenize(entry.name))
+
+    def _walk(current: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            entries = list(current.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_dir():
+                if entry.name not in IGNORED_PROJECT_DIRS and not entry.name.startswith("."):
+                    _walk(entry, depth + 1)
+            elif entry.is_file():
+                lang = EXTENSION_LANGUAGE_TOKENS.get(entry.suffix.lower())
+                if lang:
+                    lang_set.add(lang)
+
+    _walk(project_dir, 0)
+    return dir_tokens, sorted(lang_set)
+
+
 def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> ProjectFingerprint:
-    """Extract dynamic project context from manifests and brief/spec files."""
+    """Extract dynamic project context weighting codebase signals above prose."""
     tokens: List[str] = []
     sources: List[str] = []
+
+    dir_tokens, lang_tokens = _scan_codebase_structure(project_dir)
+    if dir_tokens:
+        tokens.extend(dir_tokens * 5)
+        sources.append(f"dirs:{','.join(sorted(set(dir_tokens)))}")
+    if lang_tokens:
+        tokens.extend(lang_tokens * 5)
+        sources.append(f"langs:{','.join(lang_tokens)}")
 
     json_manifests = ("package.json", "firebase.json", ".firebaserc", "wrangler.json", "wrangler.jsonc", "mcp_config.json")
     for fname in json_manifests:
         fpath = project_dir / fname
         if fpath.is_file():
             extracted = _extract_json_manifest_tokens(fpath)
-            tokens.extend(extracted * 2)  # weight dependency/config tokens higher
+            tokens.extend(extracted * 4)
             sources.append(f"manifest:{fname}")
 
     text_manifests = (
@@ -671,18 +751,21 @@ def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> Proj
         fpath = project_dir / fname
         if fpath.is_file():
             extracted = _extract_text_manifest_tokens(fpath)
-            tokens.extend(extracted * 2)
+            tokens.extend(extracted * 4)
             sources.append(f"manifest:{fname}")
 
+    prose_terms: Set[str] = set()
     for fname in BRIEF_FILES:
         fpath = project_dir / fname
         if fpath.is_file():
-            tokens.extend(tokenize(fpath.read_text(encoding="utf-8", errors="ignore")))
+            prose_terms.update(tokenize(fpath.read_text(encoding="utf-8", errors="ignore")))
             sources.append(f"brief:{fname}")
 
     if brief_text:
-        tokens.extend(tokenize(brief_text))
+        prose_terms.update(tokenize(brief_text))
         sources.append("brief:inline")
+
+    tokens.extend(sorted(prose_terms))
 
     return ProjectFingerprint(tokens=tokens, sources=sources)
 
@@ -703,7 +786,7 @@ def score_catalog_bm25(
     min_score: float = 1.5,
     k1: float = 1.5,
     b: float = 0.75,
-    relative_cutoff: float = 0.40,
+    relative_cutoff: float = 0.52,
 ) -> List[ScoredMatch]:
     """Rank catalog items against `query_tokens` using pure-Python BM25."""
     if not query_tokens or not catalog:
@@ -760,6 +843,9 @@ class ScopePlan:
     plugin_matches: List[ScoredMatch]
     recommended_skills: List[str]
     recommended_plugins: List[str]
+    library_recommended_plugins: List[str]
+    disabled_plugin_skill_paths: List[str]
+    disabled_plugin_mcp_notes: List[str]
     library_total_skills: int
     library_total_plugins: int
 
@@ -793,6 +879,18 @@ def build_scope_plan(
     skill_matches = score_catalog_bm25(fingerprint.tokens, lib_skills, top_k=top_k, min_score=min_score)
     plugin_matches = score_catalog_bm25(fingerprint.tokens, candidate_plugins, top_k=top_k, min_score=min_score)
 
+    lib_plugin_names: List[str] = []
+    disabled_skill_paths: List[str] = []
+    disabled_mcp_notes: List[str] = []
+    for match in plugin_matches:
+        if match.item.path.parent == paths.library_plugins_dir:
+            lib_plugin_names.append(match.item.dir_name)
+        elif match.item.path.parent == paths.config_plugins_dir:
+            if discover_skills(match.item.path / "skills"):
+                disabled_skill_paths.append(f"~/.gemini/config/plugins/{match.item.dir_name}/skills")
+            if (match.item.path / "mcp_config.json").is_file():
+                disabled_mcp_notes.append(match.item.dir_name)
+
     return ScopePlan(
         project_dir=project_dir,
         fingerprint=fingerprint,
@@ -800,6 +898,9 @@ def build_scope_plan(
         plugin_matches=plugin_matches,
         recommended_skills=[m.item.dir_name for m in skill_matches],
         recommended_plugins=[m.item.dir_name for m in plugin_matches],
+        library_recommended_plugins=lib_plugin_names,
+        disabled_plugin_skill_paths=disabled_skill_paths,
+        disabled_plugin_mcp_notes=disabled_mcp_notes,
         library_total_skills=len(lib_skills),
         library_total_plugins=len(candidate_plugins),
     )
@@ -816,10 +917,39 @@ def format_scope_preview(plan: ScopePlan) -> str:
     for m in plan.skill_matches:
         lines.append(f"  + {m.item.dir_name} (score={m.score:.2f}, terms={', '.join(m.matched_terms)})")
     lines.append("")
-    lines.append(f"Ranked library plugins ({len(plan.plugin_matches)} of {plan.library_total_plugins}):")
+    lines.append(f"Ranked library/disabled plugins ({len(plan.plugin_matches)} of {plan.library_total_plugins}):")
     for m in plan.plugin_matches:
         lines.append(f"  + {m.item.dir_name} (score={m.score:.2f}, terms={', '.join(m.matched_terms)})")
+    if plan.disabled_plugin_skill_paths:
+        lines.append("")
+        lines.append("Disabled plugin skills to mount in .agents/skills.json:")
+        for sp in plan.disabled_plugin_skill_paths:
+            lines.append(f"  + {sp}")
+    if plan.disabled_plugin_mcp_notes:
+        lines.append("")
+        lines.append("MCP tools note (disabled plugins):")
+        for pname in plan.disabled_plugin_mcp_notes:
+            lines.append(
+                f"  [MCP] {pname} has mcp_config.json — enable it in ~/.gemini/config/config.json if you need its MCP tools."
+            )
     return "\n".join(lines)
+
+
+def _render_skills_manifest(
+    recommended_skills: Sequence[str],
+    disabled_plugin_skill_paths: Sequence[str],
+) -> str:
+    entries = []
+    if recommended_skills:
+        entries.append(
+            {
+                "path": "~/.gemini/library/skills",
+                "include_only": list(recommended_skills),
+            }
+        )
+    for skill_path in disabled_plugin_skill_paths:
+        entries.append({"path": skill_path})
+    return json.dumps({"entries": entries}, indent=2) + "\n"
 
 
 def _render_manifest(library_subpath: str, items: Sequence[str]) -> str:
@@ -846,11 +976,11 @@ def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResul
     plugins_path = agents_dir / "plugins.json"
 
     skills_path.write_text(
-        _render_manifest("~/.gemini/library/skills", plan.recommended_skills),
+        _render_skills_manifest(plan.recommended_skills, plan.disabled_plugin_skill_paths),
         encoding="utf-8",
     )
     plugins_path.write_text(
-        _render_manifest("~/.gemini/library/plugins", plan.recommended_plugins),
+        _render_manifest("~/.gemini/library/plugins", plan.library_recommended_plugins),
         encoding="utf-8",
     )
     return ScopeApplyResult(

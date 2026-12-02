@@ -286,6 +286,91 @@ class TestDynamicFingerprintAndBM25Scoper(unittest.TestCase):
         self.assertEqual(plugins_json["entries"][0]["path"], "~/.gemini/library/plugins")
         self.assertIn("payments-pack", plugins_json["entries"][0]["include_only"])
 
+    def test_disabled_config_plugin_skills_added_to_skills_json_and_mcp_noted(self) -> None:
+        # Create a disabled plugin in ~/.gemini/config/plugins/cloud-kit with skills/ and mcp_config.json
+        disabled_plugin = self.paths.config_plugins_dir / "cloud-kit"
+        disabled_plugin.mkdir(parents=True, exist_ok=True)
+        (disabled_plugin / "plugin.json").write_text(
+            json.dumps({"name": "cloud-kit", "description": "Cloudflare Workers edge deployment"}),
+            encoding="utf-8",
+        )
+        (disabled_plugin / "mcp_config.json").write_text('{"mcpServers": {"cf": {}}}', encoding="utf-8")
+        bundled_skill = disabled_plugin / "skills" / "wrangler-deploy"
+        bundled_skill.mkdir(parents=True)
+        (bundled_skill / "SKILL.md").write_text(
+            "---\nname: wrangler-deploy\ndescription: Deploy Cloudflare Workers with wrangler.\n---\n",
+            encoding="utf-8",
+        )
+        self.paths.config_json_path.write_text(
+            json.dumps({"plugins": {"cloud-kit": {"enabled": False}}}),
+            encoding="utf-8",
+        )
+
+        proj = self.root / "edge_worker"
+        proj.mkdir()
+        (proj / "wrangler.toml").write_text("name = 'edge-worker'\n", encoding="utf-8")
+
+        plan = agy_scoper.build_scope_plan(self.paths, proj)
+        self.assertIn("cloud-kit", plan.recommended_plugins)
+        preview = agy_scoper.format_scope_preview(plan)
+        self.assertIn("mcp_config.json", preview)
+
+        applied = agy_scoper.apply_scope_plan(plan, approved=True)
+        self.assertTrue(applied.written)
+        skills_json = json.loads((proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+        plugins_json = json.loads((proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
+
+        skill_paths = [e["path"] for e in skills_json["entries"]]
+        self.assertIn("~/.gemini/config/plugins/cloud-kit/skills", skill_paths)
+        # Disabled config plugin must NOT be placed in .agents/plugins.json under library/plugins
+        plugin_includes = [
+            name for e in plugins_json["entries"] for name in e.get("include_only", [])
+        ]
+        self.assertNotIn("cloud-kit", plugin_includes)
+
+    def test_stopwords_and_one_line_plugin_descriptions_prevent_generic_false_matches(self) -> None:
+        # Generic words in STOPWORDS must be stripped
+        tokens = agy_scoper.tokenize("Build a Python app with json data, code, user files, and project setup")
+        for generic in ("app", "build", "json", "data", "code", "user", "files", "project"):
+            self.assertNotIn(generic, tokens)
+
+        # Plugin with huge body text in bundled skill without frontmatter should only index 1-line summary
+        noisy_plugin = self.paths.library_plugins_dir / "noisy-design"
+        noisy_plugin.mkdir(parents=True)
+        (noisy_plugin / "plugin.json").write_text(
+            json.dumps({"name": "noisy-design", "description": "Design mockups"}),
+            encoding="utf-8",
+        )
+        ns_skill = noisy_plugin / "skills" / "design-guide"
+        ns_skill.mkdir(parents=True)
+        (ns_skill / "SKILL.md").write_text(
+            "# Design Guide\n"
+            "First line summary for design.\n"
+            "Second line mentions kubernetes terraform helm unexpectedly.\n"
+            "Third line mentions graphql prisma unexpectedly.\n",
+            encoding="utf-8",
+        )
+        item = agy_scoper.parse_plugin_metadata(noisy_plugin)
+        self.assertNotIn("kubernetes", item.searchable_text)
+        self.assertNotIn("graphql", item.searchable_text)
+
+    def test_codebase_dirs_and_extensions_outweigh_passing_prd_mentions(self) -> None:
+        # Python project whose PRD.md mentions flutter once as an example
+        proj = self.root / "py_cli"
+        proj.mkdir()
+        (proj / "tests").mkdir()
+        (proj / "cli.py").write_text("print('hi')\n", encoding="utf-8")
+        (proj / "pyproject.toml").write_text('[project]\nname = "py-cli"\ndependencies = ["pydantic"]\n', encoding="utf-8")
+        (proj / "PRD.md").write_text(
+            "A Python CLI tool. For example, other teams use flutter or dart, but this repo is Python.",
+            encoding="utf-8",
+        )
+
+        fp = agy_scoper.extract_project_fingerprint(proj)
+        # Python & tests signals should appear multiple times (from extension + manifest + dir)
+        self.assertGreater(fp.tokens.count("python"), fp.tokens.count("flutter"))
+        self.assertIn("tests", fp.tokens)
+
 
 class TestBudgetAuditAndCLI(unittest.TestCase):
     def setUp(self) -> None:
