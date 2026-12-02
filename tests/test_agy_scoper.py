@@ -287,5 +287,74 @@ class TestDynamicFingerprintAndBM25Scoper(unittest.TestCase):
         self.assertIn("payments-pack", plugins_json["entries"][0]["include_only"])
 
 
+class TestBudgetAuditAndCLI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+
+        # Core skill
+        s1 = self.paths.config_skills_dir / "core-tdd"
+        s1.mkdir()
+        (s1 / "SKILL.md").write_text("---\nname: core-tdd\ndescription: Universal test-driven workflow.\n---\n", encoding="utf-8")
+
+        # Heavy global skill
+        s2 = self.paths.config_skills_dir / "heavy-vendor"
+        s2.mkdir()
+        (s2 / "SKILL.md").write_text("---\nname: heavy-vendor\ndescription: " + ("x" * 800) + "\n---\n", encoding="utf-8")
+
+        # Disabled global plugin should not count toward active budget
+        p_off = self.paths.config_plugins_dir / "disabled-pack"
+        p_off.mkdir()
+        (p_off / "plugin.json").write_text(json.dumps({"name": "disabled-pack", "description": "y" * 500}), encoding="utf-8")
+        self.paths.config_json_path.write_text(
+            json.dumps({"plugins": {"disabled-pack": {"enabled": False}}}),
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_audit_budget_calculates_tokens_and_flags_overflow(self) -> None:
+        report = agy_scoper.audit_budget(self.paths, budget_limit_chars=500)
+        self.assertEqual(report.global_skill_count, 2)
+        self.assertEqual(report.global_plugin_count, 0)
+        self.assertTrue(report.budget_warning)
+        self.assertEqual(report.heavy_items[0].name, "heavy-vendor")
+        rendered = agy_scoper.format_budget_report(report)
+        self.assertIn("heavy-vendor", rendered)
+        self.assertIn("WARNING", rendered)
+
+    def test_cli_end_to_end_migrate_scope_status_undo(self) -> None:
+        proj = self.root / "demo_proj"
+        proj.mkdir()
+        (proj / "package.json").write_text(json.dumps({"dependencies": {"heavy": "1.0.0"}}), encoding="utf-8")
+        (proj / "PRD.md").write_text("Use heavy vendor integration.", encoding="utf-8")
+
+        # Migrate with --yes
+        rc_mig = agy_scoper.main(["migrate", "--gemini-dir", str(self.gemini_dir), "--yes"])
+        self.assertEqual(rc_mig, 0)
+        self.assertTrue((self.paths.library_skills_dir / "heavy-vendor" / "SKILL.md").is_file())
+        self.assertFalse((self.paths.config_skills_dir / "heavy-vendor").exists())
+
+        # Scope with --yes
+        rc_scope = agy_scoper.main(["scope", "--gemini-dir", str(self.gemini_dir), "--project", str(proj), "--yes"])
+        self.assertEqual(rc_scope, 0)
+        self.assertTrue((proj / ".agents" / "skills.json").is_file())
+
+        # Status / audit
+        rc_status = agy_scoper.main(["status", "--gemini-dir", str(self.gemini_dir), "--project", str(proj)])
+        self.assertEqual(rc_status, 0)
+
+        # Undo
+        rc_undo = agy_scoper.main(["undo", "--gemini-dir", str(self.gemini_dir)])
+        self.assertEqual(rc_undo, 0)
+        self.assertTrue((self.paths.config_skills_dir / "heavy-vendor" / "SKILL.md").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

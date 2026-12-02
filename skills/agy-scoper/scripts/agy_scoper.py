@@ -10,6 +10,7 @@ Zero-hardcoding organizer and project scoper for Antigravity customizations:
 
 from __future__ import annotations
 
+import argparse
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -18,6 +19,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 PLUGIN_MARKERS = (
@@ -766,3 +768,265 @@ def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResul
         skills_json_path=skills_path,
         plugins_json_path=plugins_path,
     )
+
+
+DEFAULT_BUDGET_LIMIT_CHARS = 12000
+
+
+@dataclass(frozen=True)
+class BudgetItem:
+    """Footprint entry for an active skill or plugin."""
+
+    scope: str  # "global" or "workspace"
+    kind: str  # "skill" or "plugin"
+    name: str
+    chars: int
+    estimated_tokens: int
+
+
+@dataclass(frozen=True)
+class BudgetReport:
+    """Summary of active customization footprint and potential budget overflow."""
+
+    global_skill_count: int
+    global_plugin_count: int
+    workspace_skill_count: int
+    workspace_plugin_count: int
+    total_chars: int
+    estimated_tokens: int
+    budget_limit_chars: int
+    budget_warning: bool
+    heavy_items: List[BudgetItem]
+
+
+def _disabled_plugins(config_json_path: Path) -> Set[str]:
+    if not config_json_path.is_file():
+        return set()
+    try:
+        data = json.loads(config_json_path.read_text(encoding="utf-8", errors="ignore"))
+    except json.JSONDecodeError:
+        return set()
+    plugins_map = data.get("plugins")
+    if not isinstance(plugins_map, dict):
+        return set()
+    return {
+        name
+        for name, cfg in plugins_map.items()
+        if isinstance(cfg, dict) and cfg.get("enabled") is False
+    }
+
+
+def _read_workspace_include_only(manifest_path: Path) -> Set[str]:
+    if not manifest_path.is_file():
+        return set()
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8", errors="ignore"))
+    except json.JSONDecodeError:
+        return set()
+    names: Set[str] = set()
+    for entry in data.get("entries", []):
+        if isinstance(entry, dict):
+            for item in entry.get("include_only", []):
+                names.add(str(item))
+    return names
+
+
+def _to_budget_item(scope: str, item: CatalogItem) -> BudgetItem:
+    chars = len(item.searchable_text)
+    return BudgetItem(
+        scope=scope,
+        kind=item.kind,
+        name=item.dir_name,
+        chars=chars,
+        estimated_tokens=max(1, chars // 4),
+    )
+
+
+def audit_budget(
+    paths: ScoperPaths,
+    project_dir: Optional[Path] = None,
+    budget_limit_chars: int = DEFAULT_BUDGET_LIMIT_CHARS,
+) -> BudgetReport:
+    """Measure active global + workspace customization footprint."""
+    disabled = _disabled_plugins(paths.config_json_path)
+    global_skills = load_skill_catalog(paths.config_skills_dir)
+    global_plugins = [p for p in load_plugin_catalog(paths.config_plugins_dir) if p.dir_name not in disabled]
+
+    items: List[BudgetItem] = []
+    items.extend(_to_budget_item("global", s) for s in global_skills)
+    items.extend(_to_budget_item("global", p) for p in global_plugins)
+
+    ws_skill_count = 0
+    ws_plugin_count = 0
+    if project_dir is not None:
+        ws_skill_names = _read_workspace_include_only(project_dir / ".agents" / "skills.json")
+        ws_plugin_names = _read_workspace_include_only(project_dir / ".agents" / "plugins.json")
+        ws_skills = [s for s in load_skill_catalog(paths.library_skills_dir) if s.dir_name in ws_skill_names]
+        ws_plugins = [p for p in load_plugin_catalog(paths.library_plugins_dir) if p.dir_name in ws_plugin_names]
+        ws_skill_count = len(ws_skills)
+        ws_plugin_count = len(ws_plugins)
+        items.extend(_to_budget_item("workspace", s) for s in ws_skills)
+        items.extend(_to_budget_item("workspace", p) for p in ws_plugins)
+
+    total_chars = sum(i.chars for i in items)
+    heavy_items = sorted(items, key=lambda i: (-i.chars, i.name.lower()))[:10]
+
+    return BudgetReport(
+        global_skill_count=len(global_skills),
+        global_plugin_count=len(global_plugins),
+        workspace_skill_count=ws_skill_count,
+        workspace_plugin_count=ws_plugin_count,
+        total_chars=total_chars,
+        estimated_tokens=total_chars // 4,
+        budget_limit_chars=budget_limit_chars,
+        budget_warning=total_chars > budget_limit_chars,
+        heavy_items=heavy_items,
+    )
+
+
+def format_budget_report(report: BudgetReport) -> str:
+    """Render a human-readable budget audit report."""
+    lines = [
+        "=== agy-scoper Customization Budget Report ===",
+        f"Active global:    {report.global_skill_count} skills, {report.global_plugin_count} plugins",
+        f"Active workspace: {report.workspace_skill_count} skills, {report.workspace_plugin_count} plugins",
+        f"Total footprint:  {report.total_chars} chars (~{report.estimated_tokens} tokens)",
+        f"Budget threshold: {report.budget_limit_chars} chars",
+    ]
+    if report.budget_warning:
+        lines.append("WARNING: Active footprint exceeds budget threshold; consider running `migrate`.")
+    else:
+        lines.append("OK: Active footprint is within budget threshold.")
+
+    if report.heavy_items:
+        lines.append("")
+        lines.append("Heaviest active items:")
+        for item in report.heavy_items:
+            lines.append(
+                f"  - [{item.scope}/{item.kind}] {item.name}: {item.chars} chars (~{item.estimated_tokens} tokens)"
+            )
+    return "\n".join(lines)
+
+
+def _prompt_yes(prompt: str) -> bool:
+    try:
+        answer = input(prompt).strip().lower()
+    except EOFError:
+        return False
+    return answer in ("y", "yes")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="agy-scoper", description="Organize and scope Antigravity customizations.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_mig = sub.add_parser("migrate", help="Organize global config into Core + Library with consent & backup.")
+    p_mig.add_argument("--gemini-dir", type=Path, default=None)
+    p_mig.add_argument("--yes", action="store_true", help="Approve migration without interactive prompt.")
+    p_mig.add_argument("--dry-run", action="store_true", help="Print preview only and exit.")
+    p_mig.add_argument("--keep-skill", action="append", default=[])
+    p_mig.add_argument("--move-skill", action="append", default=[])
+    p_mig.add_argument("--keep-plugin", action="append", default=[])
+    p_mig.add_argument("--move-plugin", action="append", default=[])
+
+    p_undo = sub.add_parser("undo", help="Restore global config from backup.")
+    p_undo.add_argument("--gemini-dir", type=Path, default=None)
+    p_undo.add_argument("--backup", default=None, help="Specific backup directory name.")
+
+    p_scope = sub.add_parser("scope", help="Score library items against project and write .agents/ manifests.")
+    p_scope.add_argument("--gemini-dir", type=Path, default=None)
+    p_scope.add_argument("--project", type=Path, default=Path.cwd())
+    p_scope.add_argument("--brief", default="", help="Optional inline brief text.")
+    p_scope.add_argument("--top", type=int, default=15)
+    p_scope.add_argument("--min-score", type=float, default=0.1)
+    p_scope.add_argument("--yes", action="store_true")
+    p_scope.add_argument("--dry-run", action="store_true")
+    p_scope.add_argument("--json", action="store_true", dest="as_json")
+
+    for cmd_name in ("status", "audit"):
+        p_stat = sub.add_parser(cmd_name, help="Inspect active global + workspace customization budget.")
+        p_stat.add_argument("--gemini-dir", type=Path, default=None)
+        p_stat.add_argument("--project", type=Path, default=None)
+        p_stat.add_argument("--budget-chars", type=int, default=DEFAULT_BUDGET_LIMIT_CHARS)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint for `agy-scoper`."""
+    args = _build_parser().parse_args(argv)
+    paths = ScoperPaths.from_gemini_dir(args.gemini_dir)
+
+    if args.command == "migrate":
+        plan = build_migration_plan(
+            paths,
+            keep_skills=args.keep_skill,
+            move_skills=args.move_skill,
+            keep_plugins=args.keep_plugin,
+            move_plugins=args.move_plugin,
+        )
+        print(format_consent_preview(plan))
+        if args.dry_run:
+            return 0
+        approved = args.yes or _prompt_yes("\nProceed with migration and backup? [yes/N]: ")
+        res = execute_migration(plan, approved=approved)
+        if not res.executed:
+            print("Migration cancelled. No files were modified.")
+            return 1
+        print(f"Migration complete. Backup saved to: {res.backup_dir}")
+        return 0
+
+    if args.command == "undo":
+        res = execute_undo(paths, backup_name=args.backup)
+        if not res.restored:
+            print("No backup found to restore.")
+            return 1
+        print(f"Restored backup from: {res.backup_dir}")
+        return 0
+
+    if args.command == "scope":
+        project_dir = args.project.expanduser().resolve()
+        plan = build_scope_plan(
+            paths,
+            project_dir=project_dir,
+            brief_text=args.brief,
+            top_k=args.top,
+            min_score=args.min_score,
+        )
+        if args.as_json:
+            payload = {
+                "project": str(plan.project_dir),
+                "sources": plan.fingerprint.sources,
+                "skills": [
+                    {"name": m.item.dir_name, "score": m.score, "matched_terms": m.matched_terms}
+                    for m in plan.skill_matches
+                ],
+                "plugins": [
+                    {"name": m.item.dir_name, "score": m.score, "matched_terms": m.matched_terms}
+                    for m in plan.plugin_matches
+                ],
+            }
+            print(json.dumps(payload, indent=2))
+        else:
+            print(format_scope_preview(plan))
+        if args.dry_run:
+            return 0
+        approved = args.yes or _prompt_yes("\nWrite .agents/skills.json and .agents/plugins.json? [yes/N]: ")
+        res = apply_scope_plan(plan, approved=approved)
+        if not res.written:
+            print("Scope cancelled. No workspace files were written.")
+            return 1
+        print(f"Wrote {res.skills_json_path} and {res.plugins_json_path}")
+        return 0
+
+    if args.command in ("status", "audit"):
+        proj = args.project.expanduser().resolve() if args.project else None
+        report = audit_budget(paths, project_dir=proj, budget_limit_chars=args.budget_chars)
+        print(format_budget_report(report))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
