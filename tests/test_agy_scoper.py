@@ -356,5 +356,16 @@ class TestBudgetAuditAndCLI(unittest.TestCase):
         self.assertTrue((self.paths.config_skills_dir / "heavy-vendor" / "SKILL.md").is_file())
 
 
+class TestPluginPackaging(unittest.TestCase):
+    def test_plugin_manifest_rules_and_skill_exist(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        plugin_manifest = json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin_manifest["name"], "agy-scoper")
+        self.assertTrue((repo_root / "rules" / "AGENTS.md").is_file())
+        skill_item = agy_scoper.parse_skill_metadata(repo_root / "skills" / "agy-scoper")
+        self.assertEqual(skill_item.name, "agy-scoper")
+        self.assertIn("BM25", skill_item.description)
+
+
 if __name__ == "__main__":
     unittest.main()

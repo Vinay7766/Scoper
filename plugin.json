@@ -1,0 +1,8 @@
+{
+  "name": "agy-scoper",
+  "description": "Organize bloated global Antigravity skills/plugins into a lean Universal Core + shared Library, and dynamically scope per-project .agents/ manifests using live metadata and BM25 ranking.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Vinay7766/Scoper"
+  }
+}
