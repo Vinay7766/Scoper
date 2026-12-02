@@ -98,5 +98,82 @@ class TestPathsDiscoveryAndClassification(unittest.TestCase):
         self.assertEqual([p.name for p in result.library_plugins], ["cloudflare", "flutter"])
 
 
+class TestMigratorAndUndo(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.gemini_dir = Path(self.tmp.name) / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+
+        self._make_skill("test-driven-development", "# TDD Core\n")
+        self._make_skill("agy-scoper", "# Scoper Core\n")
+        self._make_skill("flutter-add-widget-test", "# Flutter Test\n")
+        self._make_skill("firebase-auth-basics", "# Firebase Auth\n")
+
+        self._make_plugin("agy-scoper")
+        self._make_plugin("cloudflare")
+        self.paths.config_json_path.write_text('{"plugins": {"cloudflare": {"enabled": true}}}', encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_skill(self, name: str, content: str) -> None:
+        d = self.paths.config_skills_dir / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(content, encoding="utf-8")
+
+    def _make_plugin(self, name: str) -> None:
+        d = self.paths.config_plugins_dir / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "plugin.json").write_text(f'{{"name": "{name}"}}', encoding="utf-8")
+
+    def test_migration_refused_without_consent_makes_zero_changes(self) -> None:
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-150000")
+        preview = agy_scoper.format_consent_preview(plan)
+        self.assertIn("test-driven-development", preview)
+        self.assertIn("flutter-add-widget-test", preview)
+        self.assertIn("agy-scoper-20261202-150000", preview)
+
+        result = agy_scoper.execute_migration(plan, approved=False)
+        self.assertFalse(result.executed)
+        self.assertTrue((self.paths.config_skills_dir / "flutter-add-widget-test").is_dir())
+        self.assertFalse(self.paths.library_skills_dir.exists())
+        self.assertFalse(plan.backup_dir.exists())
+
+    def test_migration_and_undo_restores_byte_for_byte(self) -> None:
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-150001")
+        result = agy_scoper.execute_migration(plan, approved=True)
+
+        self.assertTrue(result.executed)
+        self.assertTrue((plan.backup_dir / "manifest.json").is_file())
+        self.assertTrue((self.paths.config_skills_dir / "test-driven-development").is_dir())
+        self.assertTrue((self.paths.config_skills_dir / "agy-scoper").is_dir())
+        self.assertFalse((self.paths.config_skills_dir / "flutter-add-widget-test").exists())
+        self.assertFalse((self.paths.config_skills_dir / "firebase-auth-basics").exists())
+        self.assertTrue((self.paths.library_skills_dir / "flutter-add-widget-test" / "SKILL.md").is_file())
+        self.assertTrue((self.paths.library_skills_dir / "firebase-auth-basics" / "SKILL.md").is_file())
+        self.assertFalse((self.paths.config_plugins_dir / "cloudflare").exists())
+        self.assertTrue((self.paths.library_plugins_dir / "cloudflare" / "plugin.json").is_file())
+
+        undo_result = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo_result.restored)
+        self.assertEqual(
+            (self.paths.config_skills_dir / "flutter-add-widget-test" / "SKILL.md").read_text(encoding="utf-8"),
+            "# Flutter Test\n",
+        )
+        self.assertEqual(
+            (self.paths.config_skills_dir / "firebase-auth-basics" / "SKILL.md").read_text(encoding="utf-8"),
+            "# Firebase Auth\n",
+        )
+        self.assertTrue((self.paths.config_plugins_dir / "cloudflare" / "plugin.json").is_file())
+        self.assertEqual(
+            self.paths.config_json_path.read_text(encoding="utf-8"),
+            '{"plugins": {"cloudflare": {"enabled": true}}}',
+        )
+        self.assertFalse((self.paths.library_skills_dir / "flutter-add-widget-test").exists())
+        self.assertFalse((self.paths.library_plugins_dir / "cloudflare").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
