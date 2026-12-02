@@ -1,0 +1,19 @@
+# Internal planning files (per engineering workflow)
+PRD.md
+ARCHITECTURE.md
+TASKS.md
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
