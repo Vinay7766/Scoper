@@ -933,5 +933,79 @@ class TestPartBAndPartC(unittest.TestCase):
         self.assertTrue(Path(skills_json["entries"][0]["path"]).is_absolute())
 
 
+class TestMultiRootGlobalSkills(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.agents_skills_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_skill(self, root: Path, name: str, desc: str) -> Path:
+        d = root / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8")
+        return d
+
+    def test_multi_root_discovery_dedup_and_extra_dirs(self) -> None:
+        self._make_skill(self.paths.config_skills_dir, "core-tdd", "Universal test-driven workflow with git")
+        self._make_skill(self.paths.config_skills_dir, "shared-skill", "Config version")
+        self._make_skill(self.paths.agents_skills_dir, "shared-skill", "Agents duplicate version")
+        self._make_skill(self.paths.agents_skills_dir, "agents-vendor", "Agents-only vendor skill")
+
+        extra_dir = self.root / "custom_global_skills"
+        self._make_skill(extra_dir, "extra-vendor", "Extra global skill")
+        agy_scoper.save_scoper_config(
+            self.paths,
+            core_skills=["core-tdd"],
+            core_plugins=[],
+            extra_global_skill_dirs=[str(extra_dir)],
+        )
+
+        catalog = agy_scoper.load_global_skill_catalog(self.paths, agy_scoper.load_scoper_config(self.paths))
+        by_name = {c.dir_name: c for c in catalog}
+        self.assertEqual(set(by_name.keys()), {"core-tdd", "shared-skill", "agents-vendor", "extra-vendor"})
+        # config/skills takes precedence on duplicate dir_name
+        self.assertIn("Config version", by_name["shared-skill"].description)
+
+    def test_migrate_and_sha256_undo_restores_to_exact_original_roots(self) -> None:
+        self._make_skill(self.paths.config_skills_dir, "core-tdd", "Universal test-driven workflow with git")
+        self._make_skill(self.paths.config_skills_dir, "cfg-vendor", "Config vendor skill")
+        self._make_skill(self.paths.agents_skills_dir, "agents-vendor", "Agents vendor skill")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-210000")
+        res = agy_scoper.execute_migration(plan, approved=True)
+        self.assertTrue(res.executed)
+        self.assertIn("cfg-vendor", res.moved_skills)
+        self.assertIn("agents-vendor", res.moved_skills)
+        self.assertFalse((self.paths.config_skills_dir / "cfg-vendor").exists())
+        self.assertFalse((self.paths.agents_skills_dir / "agents-vendor").exists())
+        self.assertTrue((self.paths.library_skills_dir / "cfg-vendor" / "SKILL.md").is_file())
+        self.assertTrue((self.paths.library_skills_dir / "agents-vendor" / "SKILL.md").is_file())
+
+        manifest = json.loads((plan.backup_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("skill_sources", manifest)
+        self.assertEqual(Path(manifest["skill_sources"]["agents-vendor"]), self.paths.agents_skills_dir)
+
+        undo_res = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo_res.restored)
+        self.assertTrue(undo_res.verified_checksums)
+        self.assertTrue((self.paths.config_skills_dir / "cfg-vendor" / "SKILL.md").is_file())
+        self.assertTrue((self.paths.agents_skills_dir / "agents-vendor" / "SKILL.md").is_file())
+        self.assertFalse((self.paths.library_skills_dir / "agents-vendor").exists())
+
+    def test_audit_budget_counts_all_global_roots(self) -> None:
+        self._make_skill(self.paths.config_skills_dir, "s1", "First global skill")
+        self._make_skill(self.paths.agents_skills_dir, "s2", "Second global skill in agents")
+        report = agy_scoper.audit_budget(self.paths)
+        self.assertEqual(report.global_skill_count, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

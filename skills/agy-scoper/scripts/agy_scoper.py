@@ -88,6 +88,7 @@ class ScoperPaths:
     library_plugins_dir: Path
     backups_dir: Path
     scoper_config_path: Path
+    agents_skills_dir: Path
 
     @classmethod
     def from_gemini_dir(cls, gemini_dir: Optional[Path] = None) -> "ScoperPaths":
@@ -106,7 +107,19 @@ class ScoperPaths:
             library_plugins_dir=library / "plugins",
             backups_dir=base / "backups",
             scoper_config_path=base / "scoper.json",
+            agents_skills_dir=base.parent / ".agents" / "skills",
         )
+
+    def global_skill_dirs(self, extra_dirs: Sequence[Path] = ()) -> List[Path]:
+        """Return deduplicated global skill root directories in priority order."""
+        seen: Set[Path] = set()
+        roots: List[Path] = []
+        for candidate in (self.config_skills_dir, self.agents_skills_dir, *extra_dirs):
+            resolved = candidate.expanduser().resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                roots.append(resolved)
+        return roots
 
 
 @dataclass(frozen=True)
@@ -276,6 +289,25 @@ def load_plugin_catalog(plugins_dir: Path) -> List[CatalogItem]:
     return [parse_plugin_metadata(p) for p in discover_plugins(plugins_dir)]
 
 
+def load_global_skill_catalog(
+    paths: ScoperPaths,
+    scoper_cfg: Optional[Mapping[str, object]] = None,
+) -> List[CatalogItem]:
+    """Load deduplicated global skills across config/skills, .agents/skills, and extra dirs."""
+    extra_paths: List[Path] = []
+    if scoper_cfg and isinstance(scoper_cfg.get("extra_global_skill_dirs"), list):
+        extra_paths = [Path(str(p)) for p in scoper_cfg["extra_global_skill_dirs"]]
+
+    seen_names: Set[str] = set()
+    items: List[CatalogItem] = []
+    for root in paths.global_skill_dirs(extra_paths):
+        for item in load_skill_catalog(root):
+            if item.dir_name not in seen_names:
+                seen_names.add(item.dir_name)
+                items.append(item)
+    return sorted(items, key=lambda i: i.dir_name.lower())
+
+
 def load_scoper_config(paths: ScoperPaths) -> Optional[Dict[str, object]]:
     """Load `~/.gemini/scoper.json` if present."""
     if not paths.scoper_config_path.is_file():
@@ -291,6 +323,8 @@ def load_scoper_config(paths: ScoperPaths) -> Optional[Dict[str, object]]:
         }
     if isinstance(data.get("extra_core_terms"), list):
         cfg["extra_core_terms"] = [str(t) for t in data["extra_core_terms"]]
+    if isinstance(data.get("extra_global_skill_dirs"), list):
+        cfg["extra_global_skill_dirs"] = [str(p) for p in data["extra_global_skill_dirs"]]
     if isinstance(data.get("budget_chars"), int):
         cfg["budget_chars"] = data["budget_chars"]
     return cfg
@@ -342,6 +376,7 @@ def save_scoper_config(
     extra_extension_tokens: Optional[Mapping[str, str]] = None,
     extra_core_terms: Optional[Sequence[str]] = None,
     budget_chars: Optional[int] = None,
+    extra_global_skill_dirs: Optional[Sequence[str]] = None,
 ) -> Path:
     """Persist user Core vs. Library preferences to `~/.gemini/scoper.json`."""
     existing = load_scoper_config(paths) or {}
@@ -355,6 +390,13 @@ def save_scoper_config(
     core_terms = extra_core_terms if extra_core_terms is not None else existing.get("extra_core_terms")
     if core_terms:
         payload["extra_core_terms"] = list(core_terms)
+    extra_dirs = (
+        extra_global_skill_dirs
+        if extra_global_skill_dirs is not None
+        else existing.get("extra_global_skill_dirs")
+    )
+    if extra_dirs:
+        payload["extra_global_skill_dirs"] = list(extra_dirs)
     b_chars = budget_chars if budget_chars is not None else existing.get("budget_chars")
     if b_chars is not None:
         payload["budget_chars"] = int(b_chars)
@@ -386,9 +428,9 @@ def classify_items(
     extra_core_terms: Sequence[str] = (),
 ) -> ClassificationResult:
     """Classify global skills & plugins using `scoper.json` or live metadata suggestions."""
-    skills = load_skill_catalog(paths.config_skills_dir)
-    plugins = load_plugin_catalog(paths.config_plugins_dir)
     user_cfg = load_scoper_config(paths)
+    skills = load_global_skill_catalog(paths, user_cfg)
+    plugins = load_plugin_catalog(paths.config_plugins_dir)
     merged_extra = list(extra_core_terms)
     if user_cfg and isinstance(user_cfg.get("extra_core_terms"), list):
         merged_extra.extend(user_cfg["extra_core_terms"])  # type: ignore[arg-type]
@@ -603,11 +645,13 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
     _copy_if_exists(paths.scoper_config_path, plan.backup_dir / "scoper.json")
 
     checksums = _hash_tree(backup_config)
+    skill_sources = {s.dir_name: str(s.path.parent) for s in plan.classification.library_skills}
     manifest: Dict[str, object] = {
         "schema_version": 2,
         "timestamp": plan.timestamp,
         "status": "in_progress",
         "moved_skills": [s.dir_name for s in plan.classification.library_skills],
+        "skill_sources": skill_sources,
         "moved_plugins": [],
         "disabled_plugins": [p.dir_name for p in plan.classification.library_plugins],
         "preexisting_library": [],
@@ -675,30 +719,48 @@ def _find_backup_dir(backups_dir: Path, backup_name: Optional[str] = None) -> Op
     return candidates[0] if candidates else None
 
 
-def _restore_dir_from_backup(backup_subdir: Path, target_dir: Path, warnings: List[str]) -> List[str]:
-    """Restore entries from `backup_subdir` into `target_dir`, warning on conflicting live entries."""
-    restored_rel_files: List[str] = []
+def _restore_entry_from_backup(
+    entry: Path,
+    dst: Path,
+    backup_root: Path,
+    warnings: List[str],
+) -> List[Tuple[Path, str]]:
+    """Restore a single backed-up directory or file to `dst`, warning on conflict."""
+    restored: List[Tuple[Path, str]] = []
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if entry.is_dir():
+        if not dst.exists():
+            shutil.copytree(entry, dst)
+            for f in entry.rglob("*"):
+                if f.is_file():
+                    rel_to_entry = f.relative_to(entry)
+                    restored.append((dst / rel_to_entry, f.relative_to(backup_root).as_posix()))
+        elif _hash_tree(entry) != _hash_tree(dst):
+            warnings.append(f"Skipped restoring {dst.name}: live directory exists and differs from backup.")
+    elif entry.is_file():
+        if not dst.exists():
+            shutil.copy2(entry, dst)
+            restored.append((dst, entry.relative_to(backup_root).as_posix()))
+        elif _sha256_file(entry) != _sha256_file(dst):
+            warnings.append(f"Skipped restoring {dst.name}: live file exists and differs from backup.")
+    return restored
+
+
+def _restore_dir_from_backup(
+    backup_subdir: Path,
+    target_dir: Path,
+    warnings: List[str],
+    source_overrides: Optional[Mapping[str, str]] = None,
+) -> List[Tuple[Path, str]]:
+    """Restore entries from `backup_subdir` into `target_dir` (or per-entry `source_overrides`)."""
+    restored: List[Tuple[Path, str]] = []
     if not backup_subdir.is_dir():
-        return restored_rel_files
-    target_dir.mkdir(parents=True, exist_ok=True)
+        return restored
+    backup_root = backup_subdir.parent
     for entry in backup_subdir.iterdir():
-        dst = target_dir / entry.name
-        if entry.is_dir():
-            if not dst.exists():
-                shutil.copytree(entry, dst)
-                for f in entry.rglob("*"):
-                    if f.is_file():
-                        restored_rel_files.append(f.relative_to(backup_subdir.parent).as_posix())
-            else:
-                if _hash_tree(entry) != _hash_tree(dst):
-                    warnings.append(f"Skipped restoring {dst.name}: live directory exists and differs from backup.")
-        elif entry.is_file():
-            if not dst.exists():
-                shutil.copy2(entry, dst)
-                restored_rel_files.append(entry.relative_to(backup_subdir.parent).as_posix())
-            elif _sha256_file(entry) != _sha256_file(dst):
-                warnings.append(f"Skipped restoring {dst.name}: live file exists and differs from backup.")
-    return restored_rel_files
+        dest_root = Path(source_overrides[entry.name]) if (source_overrides and entry.name in source_overrides) else target_dir
+        restored.extend(_restore_entry_from_backup(entry, dest_root / entry.name, backup_root, warnings))
+    return restored
 
 
 def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoResult:
@@ -712,6 +774,7 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     moved_skills: List[str] = []
     moved_plugins: List[str] = []
     preexisting_library: List[str] = []
+    skill_sources: Dict[str, str] = {}
     scoper_existed = False
     checksums: Dict[str, str] = {}
     if manifest_path.is_file():
@@ -720,6 +783,9 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         moved_plugins = list(manifest.get("moved_plugins", []))
         preexisting_library = list(manifest.get("preexisting_library", []))
         scoper_existed = bool(manifest.get("scoper_existed", False))
+        raw_sources = manifest.get("skill_sources")
+        if isinstance(raw_sources, dict):
+            skill_sources = {str(k): str(v) for k, v in raw_sources.items()}
         raw_checksums = manifest.get("checksums")
         if isinstance(raw_checksums, dict):
             checksums = {str(k): str(v) for k, v in raw_checksums.items()}
@@ -732,14 +798,23 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
                 raise RuntimeError(f"Backup integrity check failed for {rel_posix}; live config untouched.")
 
     warnings: List[str] = []
-    restored_rel_files: List[str] = []
-    restored_rel_files.extend(_restore_dir_from_backup(backup_config / "skills", paths.config_skills_dir, warnings))
-    restored_rel_files.extend(_restore_dir_from_backup(backup_config / "plugins", paths.config_plugins_dir, warnings))
+    restored_targets: List[Tuple[Path, str]] = []
+    restored_targets.extend(
+        _restore_dir_from_backup(
+            backup_config / "skills",
+            paths.config_skills_dir,
+            warnings,
+            source_overrides=skill_sources,
+        )
+    )
+    restored_targets.extend(
+        _restore_dir_from_backup(backup_config / "plugins", paths.config_plugins_dir, warnings)
+    )
 
     backup_cfg_json = backup_config / "config.json"
     if backup_cfg_json.is_file():
         shutil.copy2(backup_cfg_json, paths.config_json_path)
-        restored_rel_files.append("config.json")
+        restored_targets.append((paths.config_json_path, "config.json"))
 
     backup_scoper_json = backup_dir / "scoper.json"
     if scoper_existed and backup_scoper_json.is_file():
@@ -769,11 +844,10 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     # B2: Verify checksums of ONLY the files that undo actually restored
     verified = False
     if checksums:
-        for rel_posix in restored_rel_files:
+        for live_file, rel_posix in restored_targets:
             expected_hash = checksums.get(rel_posix)
             if expected_hash:
-                restored_file = paths.config_dir / Path(rel_posix)
-                if not restored_file.is_file() or _sha256_file(restored_file) != expected_hash:
+                if not live_file.is_file() or _sha256_file(live_file) != expected_hash:
                     raise RuntimeError(f"Restored file checksum mismatch for {rel_posix}")
         verified = True
 
@@ -1491,15 +1565,15 @@ def audit_budget(
     measure: str = "metadata",
 ) -> BudgetReport:
     """Measure active global + workspace customization footprint."""
+    scoper_cfg = load_scoper_config(paths) or {}
     if budget_limit_chars is None:
-        scoper_cfg = load_scoper_config(paths) or {}
         cfg_limit = scoper_cfg.get("budget_chars")
         effective_limit = int(cfg_limit) if isinstance(cfg_limit, int) else DEFAULT_BUDGET_LIMIT_CHARS
     else:
         effective_limit = budget_limit_chars
 
     disabled = _disabled_plugins(paths.config_json_path)
-    global_skills = load_skill_catalog(paths.config_skills_dir)
+    global_skills = load_global_skill_catalog(paths, scoper_cfg)
     global_plugins = [p for p in load_plugin_catalog(paths.config_plugins_dir) if p.dir_name not in disabled]
 
     items: List[BudgetItem] = []
