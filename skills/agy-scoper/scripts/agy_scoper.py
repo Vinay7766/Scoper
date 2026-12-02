@@ -16,9 +16,11 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -386,12 +388,28 @@ def format_consent_preview(plan: MigrationPlan) -> str:
     lines.append(f"Stack/Domain skills moving to {plan.paths.library_skills_dir} ({len(c.library_skills)}):")
     lines.extend(f"  [MOVE] {s.dir_name}" for s in c.library_skills)
     lines.append("")
-    lines.append(f"Core plugins staying global ({len(c.core_plugins)}):")
+    lines.append(f"Core plugins staying enabled ({len(c.core_plugins)}):")
     lines.extend(f"  [KEEP] {p.dir_name}" for p in c.core_plugins)
     lines.append("")
-    lines.append(f"Stack/Domain plugins moving to {plan.paths.library_plugins_dir} ({len(c.library_plugins)}):")
-    lines.extend(f"  [MOVE] {p.dir_name}" for p in c.library_plugins)
+    lines.append(f"Stack/Domain plugins to disable in config.json ({len(c.library_plugins)}):")
+    lines.extend(f"  [DISABLE] {p.dir_name}" for p in c.library_plugins)
     return "\n".join(lines)
+
+
+def _handle_remove_readonly(func, path, exc_info) -> None:
+    """Clear read-only attribute on Windows (e.g. `.git/objects/pack/*.idx`) and retry."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _rmtree_force(path: Path) -> None:
+    """Recursively delete `path`, clearing read-only bits on Windows if needed."""
+    if not path.exists():
+        return
+    try:
+        shutil.rmtree(path, onexc=_handle_remove_readonly)
+    except TypeError:
+        shutil.rmtree(path, onerror=_handle_remove_readonly)
 
 
 def _copy_if_exists(src: Path, dst: Path) -> None:
@@ -408,14 +426,49 @@ def _move_items(items: Iterable[CatalogItem], target_root: Path) -> List[str]:
     for item in items:
         dest = target_root / item.dir_name
         if dest.exists():
-            shutil.rmtree(dest)
-        shutil.move(str(item.path), str(dest))
+            _rmtree_force(dest)
+        try:
+            os.rename(item.path, dest)
+        except OSError:
+            shutil.copytree(item.path, dest)
+            _rmtree_force(item.path)
         moved.append(item.dir_name)
     return moved
 
 
+def _disable_plugins_in_config_json(config_json_path: Path, plugin_names: Iterable[str]) -> List[str]:
+    """Disable non-core plugins in `config.json` without moving locked plugin folders."""
+    names = list(plugin_names)
+    if not names:
+        return []
+    data: Dict[str, object] = {}
+    if config_json_path.is_file():
+        try:
+            loaded = json.loads(config_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except json.JSONDecodeError:
+            data = {}
+    plugins_map = data.get("plugins")
+    if not isinstance(plugins_map, dict):
+        plugins_map = {}
+    for name in names:
+        entry = plugins_map.get(name)
+        if not isinstance(entry, dict):
+            entry = {}
+        entry["enabled"] = False
+        plugins_map[name] = entry
+    data["plugins"] = plugins_map
+    config_json_path.parent.mkdir(parents=True, exist_ok=True)
+    config_json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return names
+
+
 def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationResult:
-    """Back up global config, save `scoper.json`, and move stack items if approved."""
+    """Back up global config, save `scoper.json`, move skills, and disable non-core plugins.
+
+    Automatically rolls back to the backup if any step fails so no partial state remains.
+    """
     if not approved:
         return MigrationResult(executed=False, moved_skills=[], moved_plugins=[], backup_dir=None)
 
@@ -429,29 +482,46 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
     scoper_existed = paths.scoper_config_path.is_file()
     _copy_if_exists(paths.scoper_config_path, plan.backup_dir / "scoper.json")
 
-    moved_skills = _move_items(plan.classification.library_skills, paths.library_skills_dir)
-    moved_plugins = _move_items(plan.classification.library_plugins, paths.library_plugins_dir)
-
-    save_scoper_config(
-        paths,
-        core_skills=[s.dir_name for s in plan.classification.core_skills],
-        core_plugins=[p.dir_name for p in plan.classification.core_plugins],
-    )
-
+    # Write pre-flight manifest so auto-rollback/undo always knows what was planned
     manifest = {
         "timestamp": plan.timestamp,
-        "moved_skills": moved_skills,
-        "moved_plugins": moved_plugins,
+        "status": "in_progress",
+        "moved_skills": [s.dir_name for s in plan.classification.library_skills],
+        "moved_plugins": [],
+        "disabled_plugins": [p.dir_name for p in plan.classification.library_plugins],
         "scoper_existed": scoper_existed,
     }
     (plan.backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-    return MigrationResult(
-        executed=True,
-        moved_skills=moved_skills,
-        moved_plugins=moved_plugins,
-        backup_dir=plan.backup_dir,
-    )
+    try:
+        moved_skills = _move_items(plan.classification.library_skills, paths.library_skills_dir)
+        disabled_plugins = _disable_plugins_in_config_json(
+            paths.config_json_path,
+            (p.dir_name for p in plan.classification.library_plugins),
+        )
+
+        save_scoper_config(
+            paths,
+            core_skills=[s.dir_name for s in plan.classification.core_skills],
+            core_plugins=[p.dir_name for p in plan.classification.core_plugins],
+        )
+
+        manifest["status"] = "completed"
+        manifest["moved_skills"] = moved_skills
+        (plan.backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        return MigrationResult(
+            executed=True,
+            moved_skills=moved_skills,
+            moved_plugins=disabled_plugins,
+            backup_dir=plan.backup_dir,
+        )
+    except Exception as exc:
+        execute_undo(paths, backup_name=plan.backup_dir.name)
+        raise RuntimeError(
+            f"Migration failed safely and was automatically rolled back — nothing was changed. "
+            f"Reason: {exc}"
+        ) from exc
 
 
 def _find_backup_dir(backups_dir: Path, backup_name: Optional[str] = None) -> Optional[Path]:
@@ -469,10 +539,16 @@ def _find_backup_dir(backups_dir: Path, backup_name: Optional[str] = None) -> Op
 
 
 def _restore_dir_from_backup(backup_subdir: Path, target_dir: Path) -> None:
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
-    if backup_subdir.is_dir():
-        shutil.copytree(backup_subdir, target_dir)
+    if not backup_subdir.is_dir():
+        return
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for entry in backup_subdir.iterdir():
+        dst = target_dir / entry.name
+        if entry.is_dir():
+            if not dst.exists():
+                shutil.copytree(entry, dst)
+        elif entry.is_file():
+            shutil.copy2(entry, dst)
 
 
 def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoResult:
@@ -508,11 +584,11 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     for name in moved_skills:
         target = paths.library_skills_dir / name
         if target.exists():
-            shutil.rmtree(target)
+            _rmtree_force(target)
     for name in moved_plugins:
         target = paths.library_plugins_dir / name
         if target.exists():
-            shutil.rmtree(target)
+            _rmtree_force(target)
 
     return UndoResult(
         restored=True,
