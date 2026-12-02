@@ -1007,5 +1007,92 @@ class TestMultiRootGlobalSkills(unittest.TestCase):
         self.assertEqual(report.global_skill_count, 2)
 
 
+class TestSubfolderManifestsAndActivate(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_one_level_subfolder_manifests_detected_and_ignored_dirs_skipped(self) -> None:
+        proj = self.root / "monorepo"
+        (proj / "worker").mkdir(parents=True)
+        (proj / "worker" / "wrangler.toml").write_text('name = "edge-worker"\n', encoding="utf-8")
+        (proj / "backend").mkdir(parents=True)
+        (proj / "backend" / "package.json").write_text(
+            json.dumps({"dependencies": {"hono": "^4.0.0"}}),
+            encoding="utf-8",
+        )
+        (proj / "node_modules" / "pkg").mkdir(parents=True)
+        (proj / "node_modules" / "pkg" / "package.json").write_text(
+            json.dumps({"dependencies": {"should_ignore": "1.0.0"}}),
+            encoding="utf-8",
+        )
+
+        fp = agy_scoper.extract_project_fingerprint(proj)
+        self.assertIn("manifest:worker/wrangler.toml", fp.structural_sources)
+        self.assertIn("manifest:backend/package.json", fp.structural_sources)
+        self.assertIn("hono", fp.structural_tokens)
+        self.assertNotIn("should_ignore", fp.structural_tokens)
+
+    def test_activate_toggles_plugins_and_aborts_on_malformed_config_json(self) -> None:
+        # Installed plugins: core-plug, cf-dir (manifest name "Cloudflare Pack"), figma-plug
+        for dname, mname, desc in (
+            ("core-plug", "core-plug", "Core plugin"),
+            ("cf-dir", "Cloudflare Pack", "Cloudflare Workers wrangler"),
+            ("figma-plug", "figma-plug", "Figma design"),
+        ):
+            p = self.paths.config_plugins_dir / dname
+            p.mkdir()
+            (p / "plugin.json").write_text(json.dumps({"name": mname, "description": desc}), encoding="utf-8")
+
+        agy_scoper.save_scoper_config(self.paths, core_skills=[], core_plugins=["core-plug"])
+        self.paths.config_json_path.write_text(
+            json.dumps(
+                {
+                    "theme": "light",
+                    "plugins": {
+                        "cf-dir": {"enabled": False},
+                        "figma-plug": {"enabled": False},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        proj = self.root / "cf_proj"
+        (proj / "worker").mkdir(parents=True)
+        (proj / "worker" / "wrangler.toml").write_text('name = "w"\n', encoding="utf-8")
+        (proj / "README.md").write_text("Cloudflare Workers wrangler", encoding="utf-8")
+
+        # Scope with --activate via CLI
+        rc = agy_scoper.main(
+            ["scope", "--gemini-dir", str(self.gemini_dir), "--project", str(proj), "--yes", "--activate"]
+        )
+        self.assertEqual(rc, 0)
+
+        cfg = json.loads(self.paths.config_json_path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["theme"], "light")
+        self.assertTrue(cfg["plugins"]["core-plug"]["enabled"])
+        self.assertTrue(cfg["plugins"]["cf-dir"]["enabled"])
+        self.assertTrue(cfg["plugins"]["Cloudflare Pack"]["enabled"])
+        self.assertFalse(cfg["plugins"]["figma-plug"]["enabled"])
+
+        # Malformed config.json aborts cleanly without modification
+        bad_cfg = '{"theme": "light",}'
+        self.paths.config_json_path.write_text(bad_cfg, encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            plan = agy_scoper.build_activate_plan(self.paths, proj)
+            agy_scoper.execute_activate(plan, approved=True)
+        self.assertEqual(self.paths.config_json_path.read_text(encoding="utf-8"), bad_cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1071,18 +1071,13 @@ def extract_project_fingerprint(
         tokens.extend(lang_tokens * 3)
         _merge_weights(weighted, lang_tokens, 3.0)
 
-    json_manifests = ("package.json", "firebase.json", ".firebaserc", "wrangler.json", "wrangler.jsonc", "mcp_config.json")
-    for fname in json_manifests:
-        fpath = project_dir / fname
-        if fpath.is_file():
-            extracted = _extract_json_manifest_tokens(fpath)
-            src = f"manifest:{fname}"
-            sources.append(src)
-            structural_sources.append(src)
-            structural_tokens.extend(sorted(set(extracted)))
-            tokens.extend(extracted * 4)
-            _merge_weights(weighted, extracted, 4.0)
+    scan_roots: List[Tuple[Path, str]] = [(project_dir, "")]
+    if project_dir.is_dir():
+        for entry in sorted(project_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_dir() and entry.name not in IGNORED_PROJECT_DIRS and not entry.name.startswith("."):
+                scan_roots.append((entry, f"{entry.name}/"))
 
+    json_manifests = ("package.json", "firebase.json", ".firebaserc", "wrangler.json", "wrangler.jsonc", "mcp_config.json")
     text_manifests = (
         "pubspec.yaml",
         "pyproject.toml",
@@ -1094,16 +1089,29 @@ def extract_project_fingerprint(
         "build.gradle.kts",
         "AndroidManifest.xml",
     )
-    for fname in text_manifests:
-        fpath = project_dir / fname
-        if fpath.is_file():
-            extracted = _extract_text_manifest_tokens(fpath)
-            src = f"manifest:{fname}"
-            sources.append(src)
-            structural_sources.append(src)
-            structural_tokens.extend(sorted(set(extracted)))
-            tokens.extend(extracted * 4)
-            _merge_weights(weighted, extracted, 4.0)
+
+    for scan_dir, prefix in scan_roots:
+        for fname in json_manifests:
+            fpath = scan_dir / fname
+            if fpath.is_file():
+                extracted = _extract_json_manifest_tokens(fpath)
+                src = f"manifest:{prefix}{fname}"
+                sources.append(src)
+                structural_sources.append(src)
+                structural_tokens.extend(sorted(set(extracted)))
+                tokens.extend(extracted * 4)
+                _merge_weights(weighted, extracted, 4.0)
+
+        for fname in text_manifests:
+            fpath = scan_dir / fname
+            if fpath.is_file():
+                extracted = _extract_text_manifest_tokens(fpath)
+                src = f"manifest:{prefix}{fname}"
+                sources.append(src)
+                structural_sources.append(src)
+                structural_tokens.extend(sorted(set(extracted)))
+                tokens.extend(extracted * 4)
+                _merge_weights(weighted, extracted, 4.0)
 
     prose_terms: Set[str] = set()
     for fname in BRIEF_FILES:
@@ -1454,6 +1462,123 @@ def apply_scope_plan(plan: ScopePlan, approved: bool = False, expand_home: bool 
     )
 
 
+@dataclass(frozen=True)
+class ActivatePlan:
+    """Planned plugin enable/disable state in `config.json` for a project."""
+
+    paths: ScoperPaths
+    project_dir: Path
+    enabled_plugins: List[CatalogItem]
+    disabled_plugins: List[CatalogItem]
+
+
+@dataclass(frozen=True)
+class ActivateResult:
+    """Outcome of applying an ActivatePlan to `config.json`."""
+
+    updated: bool
+    enabled_plugins: List[str]
+    disabled_plugins: List[str]
+
+
+def build_activate_plan(paths: ScoperPaths, project_dir: Path) -> ActivatePlan:
+    """Build per-project plugin activation plan from `.agents/agy-scoper.json` and `scoper.json`."""
+    state_path = project_dir / ".agents" / "agy-scoper.json"
+    if not state_path.is_file():
+        raise RuntimeError(f"{state_path} not found; run `scope` on {project_dir} first.")
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{state_path} is not valid JSON.") from exc
+    if not isinstance(state, dict):
+        raise RuntimeError(f"{state_path} must contain a JSON object.")
+
+    scoper_cfg = load_scoper_config(paths) or {}
+    core_plugins = {str(p) for p in scoper_cfg.get("core_plugins", [])}  # type: ignore[union-attr]
+    recommended_plugins = {str(p) for p in state.get("recommended_plugins", [])}
+    target_enabled = core_plugins | recommended_plugins
+
+    installed = load_plugin_catalog(paths.config_plugins_dir)
+    enabled: List[CatalogItem] = []
+    disabled: List[CatalogItem] = []
+    for plugin in installed:
+        if plugin.dir_name in target_enabled or plugin.name in target_enabled:
+            enabled.append(plugin)
+        else:
+            disabled.append(plugin)
+
+    return ActivatePlan(
+        paths=paths,
+        project_dir=project_dir,
+        enabled_plugins=enabled,
+        disabled_plugins=disabled,
+    )
+
+
+def format_activate_preview(plan: ActivatePlan) -> str:
+    """Render a human-readable preview of plugin switches for `config.json`."""
+    lines = [
+        f"=== agy-scoper Plugin Activation Preview: {plan.project_dir} ===",
+        f"Enabling ({len(plan.enabled_plugins)}):",
+    ]
+    lines.extend(f"  [ON]  {p.dir_name}" for p in plan.enabled_plugins)
+    lines.append(f"Disabling ({len(plan.disabled_plugins)}):")
+    lines.extend(f"  [OFF] {p.dir_name}" for p in plan.disabled_plugins)
+    return "\n".join(lines)
+
+
+def _set_plugins_enabled_in_config_json(
+    config_json_path: Path,
+    enabled_items: Sequence[CatalogItem],
+    disabled_items: Sequence[CatalogItem],
+) -> None:
+    data: Dict[str, object] = {}
+    if config_json_path.is_file():
+        try:
+            loaded = json.loads(config_json_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"{config_json_path} is not valid JSON; refusing to modify it.") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"{config_json_path} must contain a top-level JSON object; refusing to modify it.")
+        data = loaded
+    plugins_map = data.get("plugins")
+    if plugins_map is None:
+        plugins_map = {}
+    elif not isinstance(plugins_map, dict):
+        raise RuntimeError(f"{config_json_path} 'plugins' field must be a JSON object; refusing to modify it.")
+
+    for flag, items in ((True, enabled_items), (False, disabled_items)):
+        for plugin in items:
+            keys = [plugin.dir_name]
+            if plugin.name and plugin.name != plugin.dir_name:
+                keys.append(plugin.name)
+            for key in keys:
+                entry = plugins_map.get(key)
+                if not isinstance(entry, dict):
+                    entry = {}
+                entry["enabled"] = flag
+                plugins_map[key] = entry
+
+    data["plugins"] = plugins_map
+    _atomic_write_text(config_json_path, json.dumps(data, indent=2) + "\n")
+
+
+def execute_activate(plan: ActivatePlan, approved: bool = False) -> ActivateResult:
+    """Apply an ActivatePlan to `~/.gemini/config/config.json` atomically."""
+    if not approved:
+        return ActivateResult(updated=False, enabled_plugins=[], disabled_plugins=[])
+    _set_plugins_enabled_in_config_json(
+        plan.paths.config_json_path,
+        plan.enabled_plugins,
+        plan.disabled_plugins,
+    )
+    return ActivateResult(
+        updated=True,
+        enabled_plugins=[p.dir_name for p in plan.enabled_plugins],
+        disabled_plugins=[p.dir_name for p in plan.disabled_plugins],
+    )
+
+
 DEFAULT_BUDGET_LIMIT_CHARS = 12000
 
 
@@ -1692,6 +1817,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scope.add_argument("--dry-run", action="store_true")
     p_scope.add_argument("--json", action="store_true", dest="as_json")
     p_scope.add_argument("--expand-home", action="store_true", help="Write absolute paths instead of ~/...")
+    p_scope.add_argument("--activate", action="store_true", help="Also toggle plugins in config.json for this project.")
+
+    p_act = sub.add_parser("activate", help="Enable core + project-matched plugins in config.json and disable others.")
+    p_act.add_argument("--gemini-dir", type=Path, default=None)
+    p_act.add_argument("--project", type=Path, default=Path.cwd())
+    p_act.add_argument("--yes", action="store_true")
+    p_act.add_argument("--dry-run", action="store_true")
 
     for cmd_name in ("status", "audit"):
         p_stat = sub.add_parser(cmd_name, help="Inspect active global + workspace customization budget.")
@@ -1769,6 +1901,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("Scope cancelled. No workspace files were written.")
             return 1
         print(f"Wrote {res.skills_json_path} and {res.plugins_json_path}")
+        if args.activate:
+            act_plan = build_activate_plan(paths, project_dir)
+            print(format_activate_preview(act_plan))
+            act_res = execute_activate(act_plan, approved=True)
+            print(f"Activated {len(act_res.enabled_plugins)} plugins in {paths.config_json_path}")
+        return 0
+
+    if args.command == "activate":
+        project_dir = args.project.expanduser().resolve()
+        act_plan = build_activate_plan(paths, project_dir)
+        print(format_activate_preview(act_plan))
+        if args.dry_run:
+            return 0
+        approved = args.yes or _prompt_yes("\nUpdate ~/.gemini/config/config.json plugins? [yes/N]: ")
+        act_res = execute_activate(act_plan, approved=approved)
+        if not act_res.updated:
+            print("Activate cancelled. config.json was not modified.")
+            return 1
+        print(f"Updated {paths.config_json_path} ({len(act_res.enabled_plugins)} enabled, {len(act_res.disabled_plugins)} disabled)")
         return 0
 
     if args.command in ("status", "audit"):

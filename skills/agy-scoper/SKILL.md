@@ -69,3 +69,5 @@ python skills/agy-scoper/scripts/agy_scoper.py undo
    - Antigravity only reloads `.agents/skills.json` at the start of a new conversation.
    - For the **remainder of the current conversation**, read the newly scoped `SKILL.md` files directly via `read_file` (from `~/.gemini/library/skills/<name>/SKILL.md` or `~/.gemini/config/plugins/<plugin>/skills/<name>/SKILL.md`) whenever those skills apply—so the user does not need to restart or open a new chat.
    - Inform the user that any future conversation in this project will load these scoped skills automatically.
+6. **Fallback for unmounted `.agents/skills.json`**:
+   - If `.agents/skills.json` exists in the workspace and any of its listed skills are not in `<skills>`, read `.agents/skills.json` and load the relevant `SKILL.md` files on demand via `read_file`.

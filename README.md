@@ -112,7 +112,8 @@ Evaluated on a synthetic 20-skill / 6-plugin fixture (`python tests/eval_scope.p
 | :--- | :--- | :--- |
 | `status` / `audit` | Show active global + workspace metadata footprint, heaviest items, and drift warnings | `--project`, `--budget-chars` |
 | `migrate` | Organize global skills into Core + Library & disable unused plugins in `config.json` | `--dry-run`, `--yes`, `--keep-skill`, `--move-skill` |
-| `scope` | Fingerprint a project and merge `.agents/skills.json`, `plugins.json`, and `agy-scoper.json` | `--project`, `--brief`, `--top`, `--min-score`, `--expand-home`, `--dry-run`, `--yes`, `--json` |
+| `scope` | Fingerprint a project and merge `.agents/skills.json`, `plugins.json`, and `agy-scoper.json` | `--project`, `--brief`, `--top`, `--min-score`, `--expand-home`, `--activate`, `--dry-run`, `--yes`, `--json` |
+| `activate` | Enable `core_plugins` + project-matched plugins in `config.json` and disable all others | `--project`, `--dry-run`, `--yes` |
 | `undo` | Verify SHA-256 backup checksums and restore global config & `scoper.json` | `--backup` |
 
 ---
