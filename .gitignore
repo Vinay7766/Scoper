@@ -1,7 +1,8 @@
-# Internal planning files (per engineering workflow)
+# Internal planning & local workspace files
 PRD.md
 ARCHITECTURE.md
 TASKS.md
+.agents/
 
 # Python
 __pycache__/

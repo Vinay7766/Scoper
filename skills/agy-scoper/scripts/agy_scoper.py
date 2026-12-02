@@ -32,9 +32,14 @@ PLUGIN_MARKERS = (
 
 STOPWORDS = frozenset(
     {
-        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has",
-        "in", "into", "is", "it", "of", "on", "or", "that", "the", "this",
-        "to", "use", "using", "when", "with", "you", "your",
+        "a", "about", "all", "an", "and", "any", "are", "as", "at", "available",
+        "be", "but", "by", "can", "do", "does", "each", "even", "every", "for",
+        "from", "get", "has", "have", "how", "if", "in", "into", "is", "it",
+        "its", "more", "need", "needs", "new", "no", "not", "of", "on", "one",
+        "only", "or", "other", "out", "set", "should", "so", "some", "such",
+        "than", "that", "the", "then", "there", "these", "they", "this", "to",
+        "use", "used", "using", "vs", "was", "were", "what", "when", "which",
+        "will", "with", "without", "would", "you", "your",
     }
 )
 
@@ -601,7 +606,7 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
 def tokenize(text: str) -> List[str]:
     """Lowercase alphanumeric tokenization splitting hyphens, underscores, and slashes."""
     raw = re.findall(r"[a-z0-9]+", text.lower())
-    return [tok for tok in raw if len(tok) > 1 and tok not in STOPWORDS]
+    return [tok for tok in raw if len(tok) > 1 and not tok.isdigit() and tok not in STOPWORDS]
 
 
 @dataclass(frozen=True)
@@ -694,10 +699,11 @@ class ScoredMatch:
 def score_catalog_bm25(
     query_tokens: Sequence[str],
     catalog: Sequence[CatalogItem],
-    top_k: int = 15,
-    min_score: float = 0.1,
+    top_k: int = 5,
+    min_score: float = 1.5,
     k1: float = 1.5,
     b: float = 0.75,
+    relative_cutoff: float = 0.40,
 ) -> List[ScoredMatch]:
     """Rank catalog items against `query_tokens` using pure-Python BM25."""
     if not query_tokens or not catalog:
@@ -738,6 +744,9 @@ def score_catalog_bm25(
             matches.append(ScoredMatch(item=item, score=round(score, 4), matched_terms=sorted(set(matched))))
 
     matches.sort(key=lambda m: (-m.score, m.item.dir_name.lower()))
+    if matches and relative_cutoff > 0:
+        threshold = matches[0].score * relative_cutoff
+        matches = [m for m in matches if m.score >= threshold]
     return matches[:top_k]
 
 
@@ -768,16 +777,21 @@ def build_scope_plan(
     paths: ScoperPaths,
     project_dir: Path,
     brief_text: str = "",
-    top_k: int = 15,
-    min_score: float = 0.1,
+    top_k: int = 10,
+    min_score: float = 1.5,
 ) -> ScopePlan:
-    """Analyze a project dynamically and rank library skills & plugins with BM25."""
+    """Analyze a project dynamically and rank library + disabled-plugin items with BM25."""
     fingerprint = extract_project_fingerprint(project_dir, brief_text=brief_text)
     lib_skills = load_skill_catalog(paths.library_skills_dir)
     lib_plugins = load_plugin_catalog(paths.library_plugins_dir)
+    disabled = _disabled_plugins(paths.config_json_path)
+    disabled_config_plugins = [
+        p for p in load_plugin_catalog(paths.config_plugins_dir) if p.dir_name in disabled
+    ]
+    candidate_plugins = lib_plugins + disabled_config_plugins
 
     skill_matches = score_catalog_bm25(fingerprint.tokens, lib_skills, top_k=top_k, min_score=min_score)
-    plugin_matches = score_catalog_bm25(fingerprint.tokens, lib_plugins, top_k=top_k, min_score=min_score)
+    plugin_matches = score_catalog_bm25(fingerprint.tokens, candidate_plugins, top_k=top_k, min_score=min_score)
 
     return ScopePlan(
         project_dir=project_dir,
@@ -787,7 +801,7 @@ def build_scope_plan(
         recommended_skills=[m.item.dir_name for m in skill_matches],
         recommended_plugins=[m.item.dir_name for m in plugin_matches],
         library_total_skills=len(lib_skills),
-        library_total_plugins=len(lib_plugins),
+        library_total_plugins=len(candidate_plugins),
     )
 
 
@@ -1013,8 +1027,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scope.add_argument("--gemini-dir", type=Path, default=None)
     p_scope.add_argument("--project", type=Path, default=Path.cwd())
     p_scope.add_argument("--brief", default="", help="Optional inline brief text.")
-    p_scope.add_argument("--top", type=int, default=15)
-    p_scope.add_argument("--min-score", type=float, default=0.1)
+    p_scope.add_argument("--top", type=int, default=5)
+    p_scope.add_argument("--min-score", type=float, default=1.5)
     p_scope.add_argument("--yes", action="store_true")
     p_scope.add_argument("--dry-run", action="store_true")
     p_scope.add_argument("--json", action="store_true", dest="as_json")
