@@ -1,45 +1,24 @@
 #!/usr/bin/env python3
 """Antigravity Project Scoper (agy-scoper) CLI.
 
-Organizes global Antigravity customizations into a lean Universal Core plus a
-shared Stack/Domain Library, and scopes per-project `.agents/` manifests from
-codebase and brief signals.
+Zero-hardcoding organizer and project scoper for Antigravity customizations:
+1. Parses live SKILL.md frontmatter and plugin.json (+ bundled skills) metadata.
+2. Stores user Core vs. Library preferences in `~/.gemini/scoper.json`.
+3. Extracts dynamic project fingerprints from manifests & briefs, ranking
+   library items with pure-Python BM25.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import re
 import shutil
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
-
-UNIVERSAL_CORE_SKILLS = frozenset(
-    {
-        "agy-customizations",
-        "agy-scoper",
-        "code-review-and-quality",
-        "code-simplification",
-        "context-engineering",
-        "debugging-and-error-recovery",
-        "git-commit-formatter",
-        "git-workflow-and-versioning",
-        "incremental-implementation",
-        "planning-and-task-breakdown",
-        "spec-driven-development",
-        "test-driven-development",
-        "using-agent-skills",
-        "verification-loop",
-    }
-)
-
-UNIVERSAL_CORE_PLUGINS = frozenset(
-    {
-        "agy-scoper",
-    }
-)
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 PLUGIN_MARKERS = (
     Path("plugin.json"),
@@ -47,10 +26,43 @@ PLUGIN_MARKERS = (
     Path(".gemini-plugin") / "plugin.json",
 )
 
+STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has",
+        "in", "into", "is", "it", "of", "on", "or", "that", "the", "this",
+        "to", "use", "using", "when", "with", "you", "your",
+    }
+)
+
+WORKFLOW_SIGNAL_TERMS = frozenset(
+    {
+        "agy-scoper",
+        "commit",
+        "context",
+        "debug",
+        "debugging",
+        "git",
+        "incremental",
+        "planning",
+        "quality",
+        "review",
+        "scoper",
+        "simplification",
+        "spec",
+        "tdd",
+        "test-driven",
+        "universal",
+        "verification",
+        "workflow",
+    }
+)
+
+BRIEF_FILES = ("PRD.md", "README.md", "ARCHITECTURE.md")
+
 
 @dataclass(frozen=True)
 class ScoperPaths:
-    """Resolved filesystem paths for Antigravity config, library, and backups."""
+    """Resolved filesystem paths for Antigravity config, library, backups, and scoper.json."""
 
     gemini_dir: Path
     config_dir: Path
@@ -61,6 +73,7 @@ class ScoperPaths:
     library_skills_dir: Path
     library_plugins_dir: Path
     backups_dir: Path
+    scoper_config_path: Path
 
     @classmethod
     def from_gemini_dir(cls, gemini_dir: Optional[Path] = None) -> "ScoperPaths":
@@ -78,34 +91,51 @@ class ScoperPaths:
             library_skills_dir=library / "skills",
             library_plugins_dir=library / "plugins",
             backups_dir=base / "backups",
+            scoper_config_path=base / "scoper.json",
         )
+
+
+@dataclass(frozen=True)
+class CatalogItem:
+    """Live metadata for a discovered skill or plugin on disk."""
+
+    kind: str  # "skill" or "plugin"
+    dir_name: str
+    name: str
+    path: Path
+    description: str
+    searchable_text: str
 
 
 @dataclass(frozen=True)
 class ClassificationResult:
     """Partition of discovered global skills and plugins into core vs library."""
 
-    core_skills: List[Path]
-    library_skills: List[Path]
-    core_plugins: List[Path]
-    library_plugins: List[Path]
+    core_skills: List[CatalogItem]
+    library_skills: List[CatalogItem]
+    core_plugins: List[CatalogItem]
+    library_plugins: List[CatalogItem]
+    from_user_config: bool
 
 
 def _is_skill_dir(entry: Path) -> bool:
     return entry.is_dir() and (entry / "SKILL.md").is_file()
 
 
-def _is_plugin_dir(entry: Path) -> bool:
+def _find_plugin_manifest(entry: Path) -> Optional[Path]:
     if not entry.is_dir():
-        return False
-    return any((entry / marker).is_file() for marker in PLUGIN_MARKERS)
+        return None
+    for marker in PLUGIN_MARKERS:
+        candidate = entry / marker
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _discover_entries(root: Path, predicate) -> List[Path]:
     if not root.is_dir():
         return []
-    entries = [p for p in root.iterdir() if predicate(p)]
-    return sorted(entries, key=lambda p: p.name.lower())
+    return sorted((p for p in root.iterdir() if predicate(p)), key=lambda p: p.name.lower())
 
 
 def discover_skills(skills_dir: Path) -> List[Path]:
@@ -115,31 +145,170 @@ def discover_skills(skills_dir: Path) -> List[Path]:
 
 def discover_plugins(plugins_dir: Path) -> List[Path]:
     """Return sorted plugin directories under `plugins_dir` with a plugin manifest."""
-    return _discover_entries(plugins_dir, _is_plugin_dir)
+    return _discover_entries(plugins_dir, lambda p: _find_plugin_manifest(p) is not None)
 
 
-def _partition_by_allowlist(items: Iterable[Path], allowlist: frozenset[str]) -> tuple[List[Path], List[Path]]:
-    core: List[Path] = []
-    library: List[Path] = []
-    for item in items:
-        if item.name in allowlist:
-            core.append(item)
-        else:
-            library.append(item)
-    return core, library
+def _parse_yaml_frontmatter(text: str) -> Dict[str, str]:
+    """Parse simple YAML frontmatter (single-line and >- / | multiline scalars)."""
+    match = re.match(r"^---\s*\r?\n(.*?)\r?\n---", text, flags=re.DOTALL)
+    if not match:
+        return {}
+
+    fields: Dict[str, str] = {}
+    lines = match.group(1).splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        kv = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if not kv:
+            idx += 1
+            continue
+        key, raw_val = kv.group(1).strip(), kv.group(2).strip()
+        if raw_val in (">-", ">", "|-", "|"):
+            block_lines: List[str] = []
+            idx += 1
+            while idx < len(lines) and (lines[idx].startswith((" ", "\t")) or not lines[idx].strip()):
+                if lines[idx].strip():
+                    block_lines.append(lines[idx].strip())
+                idx += 1
+            fields[key] = " ".join(block_lines)
+            continue
+        fields[key] = raw_val.strip("\"'")
+        idx += 1
+    return fields
 
 
-def classify_items(paths: ScoperPaths) -> ClassificationResult:
-    """Classify global skills and plugins into Universal Core vs Stack Library."""
-    skills = discover_skills(paths.config_skills_dir)
-    plugins = discover_plugins(paths.config_plugins_dir)
-    core_skills, library_skills = _partition_by_allowlist(skills, UNIVERSAL_CORE_SKILLS)
-    core_plugins, library_plugins = _partition_by_allowlist(plugins, UNIVERSAL_CORE_PLUGINS)
+def parse_skill_metadata(skill_dir: Path) -> CatalogItem:
+    """Parse a skill directory's `SKILL.md` frontmatter and fallback body."""
+    skill_md = skill_dir / "SKILL.md"
+    raw = skill_md.read_text(encoding="utf-8", errors="ignore")
+    fm = _parse_yaml_frontmatter(raw)
+    name = fm.get("name") or skill_dir.name
+    description = fm.get("description", "")
+    if not description:
+        body_lines = [ln.strip("# ").strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("---")]
+        description = " ".join(body_lines[:3])
+    searchable = f"{skill_dir.name} {name} {description}".strip()
+    return CatalogItem(
+        kind="skill",
+        dir_name=skill_dir.name,
+        name=name,
+        path=skill_dir,
+        description=description,
+        searchable_text=searchable,
+    )
+
+
+def parse_plugin_metadata(plugin_dir: Path) -> CatalogItem:
+    """Parse a plugin manifest and aggregate bundled `skills/*/SKILL.md` metadata."""
+    manifest_path = _find_plugin_manifest(plugin_dir)
+    name = plugin_dir.name
+    description = ""
+    if manifest_path is not None:
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8", errors="ignore"))
+            name = str(data.get("name") or plugin_dir.name)
+            description = str(data.get("description") or "")
+        except json.JSONDecodeError:
+            pass
+
+    bundled_parts: List[str] = []
+    bundled_skills_dir = plugin_dir / "skills"
+    if bundled_skills_dir.is_dir():
+        for skill_item in load_skill_catalog(bundled_skills_dir):
+            bundled_parts.append(f"{skill_item.name} {skill_item.description}")
+
+    searchable = " ".join(part for part in (plugin_dir.name, name, description, *bundled_parts) if part).strip()
+    return CatalogItem(
+        kind="plugin",
+        dir_name=plugin_dir.name,
+        name=name,
+        path=plugin_dir,
+        description=description,
+        searchable_text=searchable,
+    )
+
+
+def load_skill_catalog(skills_dir: Path) -> List[CatalogItem]:
+    """Load live metadata for all skills under `skills_dir`."""
+    return [parse_skill_metadata(p) for p in discover_skills(skills_dir)]
+
+
+def load_plugin_catalog(plugins_dir: Path) -> List[CatalogItem]:
+    """Load live metadata for all plugins under `plugins_dir`."""
+    return [parse_plugin_metadata(p) for p in discover_plugins(plugins_dir)]
+
+
+def load_scoper_config(paths: ScoperPaths) -> Optional[Dict[str, List[str]]]:
+    """Load `~/.gemini/scoper.json` if present."""
+    if not paths.scoper_config_path.is_file():
+        return None
+    data = json.loads(paths.scoper_config_path.read_text(encoding="utf-8"))
+    return {
+        "core_skills": list(data.get("core_skills", [])),
+        "core_plugins": list(data.get("core_plugins", [])),
+    }
+
+
+def save_scoper_config(
+    paths: ScoperPaths,
+    core_skills: Sequence[str],
+    core_plugins: Sequence[str],
+) -> Path:
+    """Persist user Core vs. Library preferences to `~/.gemini/scoper.json`."""
+    paths.scoper_config_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "core_skills": sorted(set(core_skills)),
+        "core_plugins": sorted(set(core_plugins)),
+    }
+    paths.scoper_config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return paths.scoper_config_path
+
+
+def _is_suggested_core(item: CatalogItem) -> bool:
+    if item.dir_name == "agy-scoper" or item.name == "agy-scoper":
+        return True
+    if item.kind == "plugin":
+        return False
+    lowered = item.searchable_text.lower()
+    return any(term in lowered for term in WORKFLOW_SIGNAL_TERMS)
+
+
+def classify_items(
+    paths: ScoperPaths,
+    keep_skills: Sequence[str] = (),
+    move_skills: Sequence[str] = (),
+    keep_plugins: Sequence[str] = (),
+    move_plugins: Sequence[str] = (),
+) -> ClassificationResult:
+    """Classify global skills & plugins using `scoper.json` or live metadata suggestions."""
+    skills = load_skill_catalog(paths.config_skills_dir)
+    plugins = load_plugin_catalog(paths.config_plugins_dir)
+    user_cfg = load_scoper_config(paths)
+
+    if user_cfg is not None:
+        core_skill_set = set(user_cfg["core_skills"])
+        core_plugin_set = set(user_cfg["core_plugins"])
+    else:
+        core_skill_set = {item.dir_name for item in skills if _is_suggested_core(item)}
+        core_plugin_set = {item.dir_name for item in plugins if _is_suggested_core(item)}
+
+    core_skill_set.update(keep_skills)
+    core_skill_set.difference_update(move_skills)
+    core_plugin_set.update(keep_plugins)
+    core_plugin_set.difference_update(move_plugins)
+
+    core_skills = [s for s in skills if s.dir_name in core_skill_set]
+    library_skills = [s for s in skills if s.dir_name not in core_skill_set]
+    core_plugins = [p for p in plugins if p.dir_name in core_plugin_set]
+    library_plugins = [p for p in plugins if p.dir_name not in core_plugin_set]
+
     return ClassificationResult(
         core_skills=core_skills,
         library_skills=library_skills,
         core_plugins=core_plugins,
         library_plugins=library_plugins,
+        from_user_config=user_cfg is not None,
     )
 
 
@@ -173,10 +342,23 @@ class UndoResult:
     restored_plugins: List[str]
 
 
-def build_migration_plan(paths: ScoperPaths, timestamp: Optional[str] = None) -> MigrationPlan:
+def build_migration_plan(
+    paths: ScoperPaths,
+    timestamp: Optional[str] = None,
+    keep_skills: Sequence[str] = (),
+    move_skills: Sequence[str] = (),
+    keep_plugins: Sequence[str] = (),
+    move_plugins: Sequence[str] = (),
+) -> MigrationPlan:
     """Create a MigrationPlan without touching the filesystem."""
     ts = timestamp or datetime.now().strftime("%Y%m%d-%H%M%S")
-    classification = classify_items(paths)
+    classification = classify_items(
+        paths,
+        keep_skills=keep_skills,
+        move_skills=move_skills,
+        keep_plugins=keep_plugins,
+        move_plugins=move_plugins,
+    )
     backup_dir = paths.backups_dir / f"agy-scoper-{ts}"
     return MigrationPlan(
         paths=paths,
@@ -189,22 +371,24 @@ def build_migration_plan(paths: ScoperPaths, timestamp: Optional[str] = None) ->
 def format_consent_preview(plan: MigrationPlan) -> str:
     """Render a human-readable consent preview for a MigrationPlan."""
     c = plan.classification
+    source_label = "scoper.json" if c.from_user_config else "live metadata suggestion (will save to scoper.json)"
     lines = [
         "=== agy-scoper Global-to-Library Migration Preview ===",
+        f"Classification source: {source_label}",
         f"Backup location: {plan.backup_dir}",
         "",
         f"Universal Core skills staying global ({len(c.core_skills)}):",
     ]
-    lines.extend(f"  [KEEP] {s.name}" for s in c.core_skills)
+    lines.extend(f"  [KEEP] {s.dir_name}" for s in c.core_skills)
     lines.append("")
     lines.append(f"Stack/Domain skills moving to {plan.paths.library_skills_dir} ({len(c.library_skills)}):")
-    lines.extend(f"  [MOVE] {s.name}" for s in c.library_skills)
+    lines.extend(f"  [MOVE] {s.dir_name}" for s in c.library_skills)
     lines.append("")
     lines.append(f"Core plugins staying global ({len(c.core_plugins)}):")
-    lines.extend(f"  [KEEP] {p.name}" for p in c.core_plugins)
+    lines.extend(f"  [KEEP] {p.dir_name}" for p in c.core_plugins)
     lines.append("")
     lines.append(f"Stack/Domain plugins moving to {plan.paths.library_plugins_dir} ({len(c.library_plugins)}):")
-    lines.extend(f"  [MOVE] {p.name}" for p in c.library_plugins)
+    lines.extend(f"  [MOVE] {p.dir_name}" for p in c.library_plugins)
     return "\n".join(lines)
 
 
@@ -216,20 +400,20 @@ def _copy_if_exists(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def _move_items(items: Iterable[Path], target_root: Path) -> List[str]:
+def _move_items(items: Iterable[CatalogItem], target_root: Path) -> List[str]:
     moved: List[str] = []
     target_root.mkdir(parents=True, exist_ok=True)
     for item in items:
-        dest = target_root / item.name
+        dest = target_root / item.dir_name
         if dest.exists():
             shutil.rmtree(dest)
-        shutil.move(str(item), str(dest))
-        moved.append(item.name)
+        shutil.move(str(item.path), str(dest))
+        moved.append(item.dir_name)
     return moved
 
 
 def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationResult:
-    """Back up global config and move stack items to library if approved."""
+    """Back up global config, save `scoper.json`, and move stack items if approved."""
     if not approved:
         return MigrationResult(executed=False, moved_skills=[], moved_plugins=[], backup_dir=None)
 
@@ -240,14 +424,23 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
     _copy_if_exists(paths.config_skills_dir, backup_config / "skills")
     _copy_if_exists(paths.config_plugins_dir, backup_config / "plugins")
     _copy_if_exists(paths.config_json_path, backup_config / "config.json")
+    scoper_existed = paths.scoper_config_path.is_file()
+    _copy_if_exists(paths.scoper_config_path, plan.backup_dir / "scoper.json")
 
     moved_skills = _move_items(plan.classification.library_skills, paths.library_skills_dir)
     moved_plugins = _move_items(plan.classification.library_plugins, paths.library_plugins_dir)
+
+    save_scoper_config(
+        paths,
+        core_skills=[s.dir_name for s in plan.classification.core_skills],
+        core_plugins=[p.dir_name for p in plan.classification.core_plugins],
+    )
 
     manifest = {
         "timestamp": plan.timestamp,
         "moved_skills": moved_skills,
         "moved_plugins": moved_plugins,
+        "scoper_existed": scoper_existed,
     }
     (plan.backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -281,7 +474,7 @@ def _restore_dir_from_backup(backup_subdir: Path, target_dir: Path) -> None:
 
 
 def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoResult:
-    """Restore global config from the latest (or named) backup and clean moved library items."""
+    """Restore global config and `scoper.json` byte-for-byte from backup."""
     backup_dir = _find_backup_dir(paths.backups_dir, backup_name)
     if backup_dir is None:
         return UndoResult(restored=False, backup_dir=None, restored_skills=[], restored_plugins=[])
@@ -297,10 +490,18 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     manifest_path = backup_dir / "manifest.json"
     moved_skills: List[str] = []
     moved_plugins: List[str] = []
+    scoper_existed = False
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         moved_skills = list(manifest.get("moved_skills", []))
         moved_plugins = list(manifest.get("moved_plugins", []))
+        scoper_existed = bool(manifest.get("scoper_existed", False))
+
+    backup_scoper_json = backup_dir / "scoper.json"
+    if scoper_existed and backup_scoper_json.is_file():
+        shutil.copy2(backup_scoper_json, paths.scoper_config_path)
+    elif not scoper_existed and paths.scoper_config_path.exists():
+        paths.scoper_config_path.unlink()
 
     for name in moved_skills:
         target = paths.library_skills_dir / name
@@ -319,156 +520,147 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     )
 
 
+def tokenize(text: str) -> List[str]:
+    """Lowercase alphanumeric tokenization splitting hyphens, underscores, and slashes."""
+    raw = re.findall(r"[a-z0-9]+", text.lower())
+    return [tok for tok in raw if len(tok) > 1 and tok not in STOPWORDS]
+
+
 @dataclass(frozen=True)
-class DomainRule:
-    """Declarative detection and matching rules for a tech stack or domain."""
+class ProjectFingerprint:
+    """Extracted query tokens and source descriptions for a project."""
 
-    name: str
-    file_signals: Tuple[str, ...]
-    keyword_pattern: str
-    skill_prefixes: Tuple[str, ...]
-    skill_exact: Tuple[str, ...]
-    plugins: Tuple[str, ...]
+    tokens: List[str]
+    sources: List[str]
 
 
-DOMAIN_RULES: Tuple[DomainRule, ...] = (
-    DomainRule(
-        name="flutter",
-        file_signals=("pubspec.yaml", "pubspec.lock", "lib/main.dart"),
-        keyword_pattern=r"\b(flutter|dart|widget|pubspec)\b",
-        skill_prefixes=("flutter-", "dart-"),
-        skill_exact=(),
-        plugins=("flutter",),
-    ),
-    DomainRule(
-        name="cloudflare",
-        file_signals=("wrangler.toml", "wrangler.jsonc", "wrangler.json"),
-        keyword_pattern=r"\b(cloudflare|wrangler|workers|durable objects|d1|r2|kv)\b",
-        skill_prefixes=("workers-", "cloudflare", "sandbox-"),
-        skill_exact=("wrangler", "cf-cli", "agents-sdk", "artifacts", "basin", "durable-objects", "flagship", "frameworks-on-cloudflare", "gateway-workers", "k2", "nextjs-on-cloudflare", "turnstile-spin"),
-        plugins=("cloudflare",),
-    ),
-    DomainRule(
-        name="firebase",
-        file_signals=("firebase.json", ".firebaserc", "firestore.rules"),
-        keyword_pattern=r"\b(firebase|firestore|crashlytics|remote config)\b",
-        skill_prefixes=("firebase-", "firestore-"),
-        skill_exact=("extension-to-functions-codebase",),
-        plugins=("firebase",),
-    ),
-    DomainRule(
-        name="web",
-        file_signals=("package.json", "tsconfig.json", "vite.config.ts", "vite.config.js", "next.config.js", "next.config.mjs", "next.config.ts", "index.html"),
-        keyword_pattern=r"\b(next\.?js|react|vue|svelte|tailwind|frontend|web app|html|css|wcag|a11y|browser)\b",
-        skill_prefixes=("frontend-", "browser-"),
-        skill_exact=("modern-web-guidance", "web-perf", "chrome-extensions"),
-        plugins=("chrome-devtools-plugin",),
-    ),
-    DomainRule(
-        name="python",
-        file_signals=("pyproject.toml", "requirements.txt", "setup.py", "Pipfile"),
-        keyword_pattern=r"\b(python|pydantic|fastapi|django|flask|pytest)\b",
-        skill_prefixes=(),
-        skill_exact=("json-to-pydantic",),
-        plugins=(),
-    ),
-    DomainRule(
-        name="android",
-        file_signals=("AndroidManifest.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "android"),
-        keyword_pattern=r"\b(android|kotlin|jetpack compose|gradle|adb|avd)\b",
-        skill_prefixes=("android-", "compose-"),
-        skill_exact=(),
-        plugins=("android-cli-plugin",),
-    ),
-    DomainRule(
-        name="figma",
-        file_signals=(),
-        keyword_pattern=r"\b(figma|figjam|design-to-code)\b",
-        skill_prefixes=("figma-",),
-        skill_exact=(),
-        plugins=("figma",),
-    ),
-    DomainRule(
-        name="canva",
-        file_signals=(),
-        keyword_pattern=r"\b(canva|brand kit)\b",
-        skill_prefixes=("canva-",),
-        skill_exact=(),
-        plugins=("canva",),
-    ),
-    DomainRule(
-        name="gemini",
-        file_signals=(),
-        keyword_pattern=r"\b(gemini api|gemini-api|google genai|multimodal)\b",
-        skill_prefixes=("gemini-",),
-        skill_exact=(),
-        plugins=("gemini-api",),
-    ),
-    DomainRule(
-        name="mcp",
-        file_signals=("mcp_config.json",),
-        keyword_pattern=r"\b(mcp server|model context protocol)\b",
-        skill_prefixes=("mcp-",),
-        skill_exact=(),
-        plugins=(),
-    ),
-    DomainRule(
-        name="security",
-        file_signals=(),
-        keyword_pattern=r"\b(oauth|jwt|authentication|owasp|security audit)\b",
-        skill_prefixes=("security-",),
-        skill_exact=(),
-        plugins=(),
-    ),
-    DomainRule(
-        name="performance",
-        file_signals=(),
-        keyword_pattern=r"\b(core web vitals|lighthouse|profiling|performance optimization)\b",
-        skill_prefixes=("performance-",),
-        skill_exact=("web-perf",),
-        plugins=(),
-    ),
-)
+def _extract_json_manifest_tokens(path: Path) -> List[str]:
+    raw = path.read_text(encoding="utf-8", errors="ignore")
+    cleaned = re.sub(r"//.*?$|/\*.*?\*/", "", raw, flags=re.MULTILINE | re.DOTALL)
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return tokenize(raw)
 
-BRIEF_FILES = ("PRD.md", "README.md", "ARCHITECTURE.md")
+    parts: List[str] = []
+    for key in ("name", "description"):
+        if isinstance(data.get(key), str):
+            parts.append(data[key])
+    for dep_key in ("dependencies", "devDependencies", "peerDependencies", "mcpServers"):
+        deps = data.get(dep_key)
+        if isinstance(deps, dict):
+            parts.extend(deps.keys())
+    for top_key, top_val in data.items():
+        if isinstance(top_val, (dict, list)) and top_key not in ("dependencies", "devDependencies", "peerDependencies"):
+            parts.append(top_key)
+    return tokenize(" ".join(parts))
 
 
-def _read_brief_sources(project_dir: Path, extra_brief: str = "") -> str:
-    chunks: List[str] = [extra_brief] if extra_brief else []
-    for filename in BRIEF_FILES:
-        candidate = project_dir / filename
-        if candidate.is_file():
-            chunks.append(candidate.read_text(encoding="utf-8", errors="ignore"))
-    return "\n".join(chunks)
+def _extract_text_manifest_tokens(path: Path) -> List[str]:
+    return tokenize(path.read_text(encoding="utf-8", errors="ignore"))
 
 
-def detect_project_domains(project_dir: Path, brief_text: str = "") -> Dict[str, List[str]]:
-    """Detect tech stacks/domains from project files and brief/spec text.
+def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> ProjectFingerprint:
+    """Extract dynamic project context from manifests and brief/spec files."""
+    tokens: List[str] = []
+    sources: List[str] = []
 
-    Returns a mapping of domain name -> list of matched signal descriptions.
-    """
-    combined_brief = _read_brief_sources(project_dir, brief_text)
-    detected: Dict[str, List[str]] = {}
+    json_manifests = ("package.json", "firebase.json", ".firebaserc", "wrangler.json", "wrangler.jsonc", "mcp_config.json")
+    for fname in json_manifests:
+        fpath = project_dir / fname
+        if fpath.is_file():
+            extracted = _extract_json_manifest_tokens(fpath)
+            tokens.extend(extracted * 2)  # weight dependency/config tokens higher
+            sources.append(f"manifest:{fname}")
 
-    for rule in DOMAIN_RULES:
-        reasons: List[str] = []
-        for signal in rule.file_signals:
-            if (project_dir / signal).exists():
-                reasons.append(f"file:{signal}")
-        if rule.keyword_pattern and combined_brief:
-            match = re.search(rule.keyword_pattern, combined_brief, flags=re.IGNORECASE)
-            if match:
-                reasons.append(f"brief:{match.group(0)}")
-        if reasons:
-            detected[rule.name] = reasons
+    text_manifests = (
+        "pubspec.yaml",
+        "pyproject.toml",
+        "requirements.txt",
+        "Cargo.toml",
+        "go.mod",
+        "wrangler.toml",
+        "build.gradle",
+        "build.gradle.kts",
+        "AndroidManifest.xml",
+    )
+    for fname in text_manifests:
+        fpath = project_dir / fname
+        if fpath.is_file():
+            extracted = _extract_text_manifest_tokens(fpath)
+            tokens.extend(extracted * 2)
+            sources.append(f"manifest:{fname}")
 
-    return detected
+    for fname in BRIEF_FILES:
+        fpath = project_dir / fname
+        if fpath.is_file():
+            tokens.extend(tokenize(fpath.read_text(encoding="utf-8", errors="ignore")))
+            sources.append(f"brief:{fname}")
+
+    if brief_text:
+        tokens.extend(tokenize(brief_text))
+        sources.append("brief:inline")
+
+    return ProjectFingerprint(tokens=tokens, sources=sources)
 
 
-def _matches_domain(item_name: str, rule: DomainRule, is_plugin: bool) -> bool:
-    if is_plugin:
-        return item_name in rule.plugins
-    return item_name in rule.skill_exact or any(item_name.startswith(prefix) for prefix in rule.skill_prefixes)
+@dataclass(frozen=True)
+class ScoredMatch:
+    """BM25-ranked catalog item with matched query terms."""
+
+    item: CatalogItem
+    score: float
+    matched_terms: List[str]
+
+
+def score_catalog_bm25(
+    query_tokens: Sequence[str],
+    catalog: Sequence[CatalogItem],
+    top_k: int = 15,
+    min_score: float = 0.1,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> List[ScoredMatch]:
+    """Rank catalog items against `query_tokens` using pure-Python BM25."""
+    if not query_tokens or not catalog:
+        return []
+
+    docs_tokens: List[List[str]] = [tokenize(item.searchable_text) for item in catalog]
+    n_docs = len(docs_tokens)
+    avgdl = sum(len(dt) for dt in docs_tokens) / n_docs if n_docs else 1.0
+    avgdl = max(avgdl, 1.0)
+
+    df: Counter[str] = Counter()
+    doc_tfs: List[Counter[str]] = []
+    for dt in docs_tokens:
+        tf = Counter(dt)
+        doc_tfs.append(tf)
+        for term in tf:
+            df[term] += 1
+
+    query_tf = Counter(query_tokens)
+    matches: List[ScoredMatch] = []
+
+    for item, dt, tf in zip(catalog, docs_tokens, doc_tfs):
+        dl = len(dt)
+        score = 0.0
+        matched: List[str] = []
+        for q_term, q_freq in query_tf.items():
+            term_tf = tf.get(q_term, 0)
+            if term_tf == 0:
+                continue
+            matched.append(q_term)
+            doc_freq = df.get(q_term, 0)
+            idf = math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
+            denom = term_tf + k1 * (1.0 - b + b * (dl / avgdl))
+            tf_norm = (term_tf * (k1 + 1.0)) / denom
+            score += idf * tf_norm * min(q_freq, 3)
+
+        if score >= min_score and matched:
+            matches.append(ScoredMatch(item=item, score=round(score, 4), matched_terms=sorted(set(matched))))
+
+    matches.sort(key=lambda m: (-m.score, m.item.dir_name.lower()))
+    return matches[:top_k]
 
 
 @dataclass(frozen=True)
@@ -476,11 +668,11 @@ class ScopePlan:
     """Recommended `.agents/` manifests for a project."""
 
     project_dir: Path
-    detected_domains: Dict[str, List[str]]
+    fingerprint: ProjectFingerprint
+    skill_matches: List[ScoredMatch]
+    plugin_matches: List[ScoredMatch]
     recommended_skills: List[str]
     recommended_plugins: List[str]
-    already_global_skills: List[str]
-    already_global_plugins: List[str]
     library_total_skills: int
     library_total_plugins: int
 
@@ -494,78 +686,47 @@ class ScopeApplyResult:
     plugins_json_path: Optional[Path]
 
 
-def build_scope_plan(paths: ScoperPaths, project_dir: Path, brief_text: str = "") -> ScopePlan:
-    """Analyze a project and compute minimal `.agents/` skill & plugin recommendations."""
-    detected = detect_project_domains(project_dir, brief_text=brief_text)
-    active_rules = [r for r in DOMAIN_RULES if r.name in detected]
+def build_scope_plan(
+    paths: ScoperPaths,
+    project_dir: Path,
+    brief_text: str = "",
+    top_k: int = 15,
+    min_score: float = 0.1,
+) -> ScopePlan:
+    """Analyze a project dynamically and rank library skills & plugins with BM25."""
+    fingerprint = extract_project_fingerprint(project_dir, brief_text=brief_text)
+    lib_skills = load_skill_catalog(paths.library_skills_dir)
+    lib_plugins = load_plugin_catalog(paths.library_plugins_dir)
 
-    lib_skills = [p.name for p in discover_skills(paths.library_skills_dir)]
-    lib_plugins = [p.name for p in discover_plugins(paths.library_plugins_dir)]
-    global_skills = {p.name for p in discover_skills(paths.config_skills_dir)}
-    global_plugins = {p.name for p in discover_plugins(paths.config_plugins_dir)}
-
-    rec_skills = sorted(
-        name
-        for name in lib_skills
-        if any(_matches_domain(name, rule, is_plugin=False) for rule in active_rules)
-    )
-    rec_plugins = sorted(
-        name
-        for name in lib_plugins
-        if any(_matches_domain(name, rule, is_plugin=True) for rule in active_rules)
-    )
-    already_skills = sorted(
-        name
-        for name in global_skills
-        if name not in UNIVERSAL_CORE_SKILLS
-        and any(_matches_domain(name, rule, is_plugin=False) for rule in active_rules)
-    )
-    already_plugins = sorted(
-        name
-        for name in global_plugins
-        if name not in UNIVERSAL_CORE_PLUGINS
-        and any(_matches_domain(name, rule, is_plugin=True) for rule in active_rules)
-    )
+    skill_matches = score_catalog_bm25(fingerprint.tokens, lib_skills, top_k=top_k, min_score=min_score)
+    plugin_matches = score_catalog_bm25(fingerprint.tokens, lib_plugins, top_k=top_k, min_score=min_score)
 
     return ScopePlan(
         project_dir=project_dir,
-        detected_domains=detected,
-        recommended_skills=rec_skills,
-        recommended_plugins=rec_plugins,
-        already_global_skills=already_skills,
-        already_global_plugins=already_plugins,
+        fingerprint=fingerprint,
+        skill_matches=skill_matches,
+        plugin_matches=plugin_matches,
+        recommended_skills=[m.item.dir_name for m in skill_matches],
+        recommended_plugins=[m.item.dir_name for m in plugin_matches],
         library_total_skills=len(lib_skills),
         library_total_plugins=len(lib_plugins),
     )
 
 
 def format_scope_preview(plan: ScopePlan) -> str:
-    """Render a human-readable preview of detected domains and `.agents/` manifests."""
+    """Render a human-readable BM25 scope preview for semantic review."""
     lines = [
         f"=== agy-scoper Project Scope Preview: {plan.project_dir} ===",
-        "Detected domains:",
+        f"Fingerprint sources: {', '.join(plan.fingerprint.sources) or '(none)'}",
+        "",
+        f"Ranked library skills ({len(plan.skill_matches)} of {plan.library_total_skills}):",
     ]
-    if not plan.detected_domains:
-        lines.append("  (none detected — only Universal Core skills will be active)")
-    else:
-        for domain, reasons in plan.detected_domains.items():
-            lines.append(f"  - {domain}: {', '.join(reasons)}")
-
+    for m in plan.skill_matches:
+        lines.append(f"  + {m.item.dir_name} (score={m.score:.2f}, terms={', '.join(m.matched_terms)})")
     lines.append("")
-    lines.append(
-        f"Library skills to enable ({len(plan.recommended_skills)} of {plan.library_total_skills}):"
-    )
-    lines.extend(f"  + {s}" for s in plan.recommended_skills)
-    lines.append("")
-    lines.append(
-        f"Library plugins to enable ({len(plan.recommended_plugins)} of {plan.library_total_plugins}):"
-    )
-    lines.extend(f"  + {p}" for p in plan.recommended_plugins)
-    if plan.already_global_skills or plan.already_global_plugins:
-        lines.append("")
-        lines.append("Already active globally (consider running `migrate` to save budget):")
-        lines.extend(f"  * skill: {s}" for s in plan.already_global_skills)
-        lines.extend(f"  * plugin: {p}" for p in plan.already_global_plugins)
+    lines.append(f"Ranked library plugins ({len(plan.plugin_matches)} of {plan.library_total_plugins}):")
+    for m in plan.plugin_matches:
+        lines.append(f"  + {m.item.dir_name} (score={m.score:.2f}, terms={', '.join(m.matched_terms)})")
     return "\n".join(lines)
 
 

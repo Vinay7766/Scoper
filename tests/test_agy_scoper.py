@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -9,93 +10,117 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import agy_scoper  # noqa: E402
 
 
-class TestPathsDiscoveryAndClassification(unittest.TestCase):
+class TestPathsCatalogAndUserConfig(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.gemini_dir = Path(self.tmp.name) / ".gemini"
-        self.config_skills = self.gemini_dir / "config" / "skills"
-        self.config_plugins = self.gemini_dir / "config" / "plugins"
-        self.config_skills.mkdir(parents=True)
-        self.config_plugins.mkdir(parents=True)
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _make_skill(self, root: Path, name: str, content: str = "# Skill\n") -> Path:
-        skill_dir = root / name
+    def _make_skill(self, root: Path, dirname: str, content: str) -> Path:
+        skill_dir = root / dirname
         skill_dir.mkdir(parents=True, exist_ok=True)
         (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
         return skill_dir
 
-    def _make_plugin(self, root: Path, name: str, marker: str = "plugin.json") -> Path:
-        plugin_dir = root / name
+    def _make_plugin(
+        self,
+        root: Path,
+        dirname: str,
+        marker: str = "plugin.json",
+        description: str = "",
+        bundled_skills: dict[str, str] | None = None,
+    ) -> Path:
+        plugin_dir = root / dirname
         marker_path = plugin_dir / marker
         marker_path.parent.mkdir(parents=True, exist_ok=True)
-        marker_path.write_text(f'{{"name": "{name}"}}', encoding="utf-8")
+        payload = {"name": dirname}
+        if description:
+            payload["description"] = description
+        marker_path.write_text(json.dumps(payload), encoding="utf-8")
+        if bundled_skills:
+            for sname, scontent in bundled_skills.items():
+                self._make_skill(plugin_dir / "skills", sname, scontent)
         return plugin_dir
 
-    def test_scoper_paths_resolution(self) -> None:
-        paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
-        self.assertEqual(paths.gemini_dir, self.gemini_dir)
-        self.assertEqual(paths.config_dir, self.gemini_dir / "config")
-        self.assertEqual(paths.config_skills_dir, self.gemini_dir / "config" / "skills")
-        self.assertEqual(paths.config_plugins_dir, self.gemini_dir / "config" / "plugins")
-        self.assertEqual(paths.library_dir, self.gemini_dir / "library")
-        self.assertEqual(paths.library_skills_dir, self.gemini_dir / "library" / "skills")
-        self.assertEqual(paths.library_plugins_dir, self.gemini_dir / "library" / "plugins")
-        self.assertEqual(paths.backups_dir, self.gemini_dir / "backups")
+    def test_scoper_paths_resolution_includes_scoper_json(self) -> None:
+        self.assertEqual(self.paths.gemini_dir, self.gemini_dir.resolve())
+        self.assertEqual(self.paths.config_dir, self.gemini_dir.resolve() / "config")
+        self.assertEqual(self.paths.library_dir, self.gemini_dir.resolve() / "library")
+        self.assertEqual(self.paths.backups_dir, self.gemini_dir.resolve() / "backups")
+        self.assertEqual(self.paths.scoper_config_path, self.gemini_dir.resolve() / "scoper.json")
 
-    def test_discover_skills_ignores_non_skill_entries(self) -> None:
-        self._make_skill(self.config_skills, "test-driven-development")
-        self._make_skill(self.config_skills, "flutter-add-widget-test")
-        (self.config_skills / "not-a-skill-dir").mkdir()
-        (self.config_skills / "stray-file.txt").write_text("hi", encoding="utf-8")
-
-        discovered = agy_scoper.discover_skills(self.config_skills)
-        self.assertEqual([d.name for d in discovered], ["flutter-add-widget-test", "test-driven-development"])
-
-    def test_discover_plugins_supports_native_and_extension_markers(self) -> None:
-        self._make_plugin(self.config_plugins, "cloudflare", "plugin.json")
-        self._make_plugin(self.config_plugins, "flutter", ".antigravity-plugin/plugin.json")
-        self._make_plugin(self.config_plugins, "firebase", ".gemini-plugin/plugin.json")
-        (self.config_plugins / "empty-dir").mkdir()
-
-        discovered = agy_scoper.discover_plugins(self.config_plugins)
-        self.assertEqual([d.name for d in discovered], ["cloudflare", "firebase", "flutter"])
-
-    def test_classify_items_separates_universal_core_from_stack_library(self) -> None:
-        self._make_skill(self.config_skills, "test-driven-development")
-        self._make_skill(self.config_skills, "debugging-and-error-recovery")
-        self._make_skill(self.config_skills, "git-workflow-and-versioning")
-        self._make_skill(self.config_skills, "spec-driven-development")
-        self._make_skill(self.config_skills, "agy-scoper")
-        self._make_skill(self.config_skills, "flutter-add-widget-test")
-        self._make_skill(self.config_skills, "firebase-auth-basics")
-        self._make_skill(self.config_skills, "workers-development")
-
-        self._make_plugin(self.config_plugins, "agy-scoper")
-        self._make_plugin(self.config_plugins, "cloudflare")
-        self._make_plugin(self.config_plugins, "flutter")
-
-        paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
-        result = agy_scoper.classify_items(paths)
-
-        self.assertEqual(
-            [s.name for s in result.core_skills],
-            [
-                "agy-scoper",
-                "debugging-and-error-recovery",
-                "git-workflow-and-versioning",
-                "spec-driven-development",
-                "test-driven-development",
-            ],
+    def test_parse_skill_frontmatter_single_and_multiline(self) -> None:
+        self._make_skill(
+            self.paths.config_skills_dir,
+            "my-workflow",
+            (
+                "---\n"
+                "name: my-workflow\n"
+                "description: >-\n"
+                "  Guides systematic root-cause debugging\n"
+                "  and test-driven verification.\n"
+                "---\n\n# Body\n"
+            ),
         )
-        self.assertEqual(
-            [s.name for s in result.library_skills],
-            ["firebase-auth-basics", "flutter-add-widget-test", "workers-development"],
+        items = agy_scoper.load_skill_catalog(self.paths.config_skills_dir)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].name, "my-workflow")
+        self.assertIn("systematic root-cause debugging", items[0].description)
+        self.assertIn("test-driven verification", items[0].description)
+
+    def test_load_plugin_catalog_aggregates_bundled_skills(self) -> None:
+        self._make_plugin(
+            self.paths.config_plugins_dir,
+            "edge-kit",
+            marker=".antigravity-plugin/plugin.json",
+            description="Edge runtime toolkit",
+            bundled_skills={
+                "edge-kv": "---\nname: edge-kv\ndescription: Manage distributed key-value storage.\n---\n"
+            },
         )
-        self.assertEqual([p.name for p in result.core_plugins], ["agy-scoper"])
-        self.assertEqual([p.name for p in result.library_plugins], ["cloudflare", "flutter"])
+        items = agy_scoper.load_plugin_catalog(self.paths.config_plugins_dir)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].name, "edge-kit")
+        self.assertIn("Edge runtime toolkit", items[0].description)
+        self.assertIn("distributed key-value storage", items[0].searchable_text)
+
+    def test_classify_uses_scoper_json_and_metadata_suggestion_fallback(self) -> None:
+        self._make_skill(
+            self.paths.config_skills_dir,
+            "custom-tdd",
+            "---\nname: custom-tdd\ndescription: Universal test-driven development and git workflow.\n---\n",
+        )
+        self._make_skill(
+            self.paths.config_skills_dir,
+            "stripe-webhooks",
+            "---\nname: stripe-webhooks\ndescription: Handle Stripe payment webhooks and checkout sessions.\n---\n",
+        )
+        self._make_plugin(self.paths.config_plugins_dir, "agy-scoper", description="Project scoper")
+        self._make_plugin(self.paths.config_plugins_dir, "stripe-kit", description="Stripe payments")
+
+        # Without scoper.json, initial suggestion uses metadata dynamically
+        suggested = agy_scoper.classify_items(self.paths)
+        self.assertIn("custom-tdd", [s.name for s in suggested.core_skills])
+        self.assertIn("stripe-webhooks", [s.name for s in suggested.library_skills])
+        self.assertIn("agy-scoper", [p.name for p in suggested.core_plugins])
+        self.assertIn("stripe-kit", [p.name for p in suggested.library_plugins])
+
+        # With scoper.json, user preference overrides suggestion
+        agy_scoper.save_scoper_config(
+            self.paths,
+            core_skills=["stripe-webhooks"],
+            core_plugins=["agy-scoper", "stripe-kit"],
+        )
+        from_cfg = agy_scoper.classify_items(self.paths)
+        self.assertEqual([s.name for s in from_cfg.core_skills], ["stripe-webhooks"])
+        self.assertEqual([s.name for s in from_cfg.library_skills], ["custom-tdd"])
+        self.assertEqual([p.name for p in from_cfg.core_plugins], ["agy-scoper", "stripe-kit"])
+        self.assertEqual(from_cfg.library_plugins, [])
 
 
 class TestMigratorAndUndo(unittest.TestCase):
@@ -106,14 +131,13 @@ class TestMigratorAndUndo(unittest.TestCase):
         self.paths.config_skills_dir.mkdir(parents=True)
         self.paths.config_plugins_dir.mkdir(parents=True)
 
-        self._make_skill("test-driven-development", "# TDD Core\n")
-        self._make_skill("agy-scoper", "# Scoper Core\n")
-        self._make_skill("flutter-add-widget-test", "# Flutter Test\n")
-        self._make_skill("firebase-auth-basics", "# Firebase Auth\n")
+        self._make_skill("core-tdd", "---\nname: core-tdd\ndescription: Universal test-driven development.\n---\n")
+        self._make_skill("agy-scoper", "---\nname: agy-scoper\ndescription: Scoper tool.\n---\n")
+        self._make_skill("vendor-sdk", "---\nname: vendor-sdk\ndescription: Build VendorCloud widgets.\n---\n")
 
-        self._make_plugin("agy-scoper")
-        self._make_plugin("cloudflare")
-        self.paths.config_json_path.write_text('{"plugins": {"cloudflare": {"enabled": true}}}', encoding="utf-8")
+        self._make_plugin("agy-scoper", "Scoper plugin")
+        self._make_plugin("vendor-plugin", "VendorCloud plugin")
+        self.paths.config_json_path.write_text('{"plugins": {"vendor-plugin": {"enabled": true}}}', encoding="utf-8")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -123,59 +147,54 @@ class TestMigratorAndUndo(unittest.TestCase):
         d.mkdir(parents=True, exist_ok=True)
         (d / "SKILL.md").write_text(content, encoding="utf-8")
 
-    def _make_plugin(self, name: str) -> None:
+    def _make_plugin(self, name: str, desc: str) -> None:
         d = self.paths.config_plugins_dir / name
         d.mkdir(parents=True, exist_ok=True)
-        (d / "plugin.json").write_text(f'{{"name": "{name}"}}', encoding="utf-8")
+        (d / "plugin.json").write_text(json.dumps({"name": name, "description": desc}), encoding="utf-8")
 
     def test_migration_refused_without_consent_makes_zero_changes(self) -> None:
         plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-150000")
         preview = agy_scoper.format_consent_preview(plan)
-        self.assertIn("test-driven-development", preview)
-        self.assertIn("flutter-add-widget-test", preview)
+        self.assertIn("core-tdd", preview)
+        self.assertIn("vendor-sdk", preview)
         self.assertIn("agy-scoper-20261202-150000", preview)
 
         result = agy_scoper.execute_migration(plan, approved=False)
         self.assertFalse(result.executed)
-        self.assertTrue((self.paths.config_skills_dir / "flutter-add-widget-test").is_dir())
+        self.assertTrue((self.paths.config_skills_dir / "vendor-sdk").is_dir())
         self.assertFalse(self.paths.library_skills_dir.exists())
-        self.assertFalse(plan.backup_dir.exists())
+        self.assertFalse(self.paths.scoper_config_path.exists())
 
-    def test_migration_and_undo_restores_byte_for_byte(self) -> None:
-        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-150001")
+    def test_migration_saves_scoper_json_and_undo_restores_byte_for_byte(self) -> None:
+        plan = agy_scoper.build_migration_plan(
+            self.paths,
+            timestamp="20261202-150001",
+            keep_skills=["core-tdd", "agy-scoper"],
+            move_skills=["vendor-sdk"],
+        )
         result = agy_scoper.execute_migration(plan, approved=True)
 
         self.assertTrue(result.executed)
-        self.assertTrue((plan.backup_dir / "manifest.json").is_file())
-        self.assertTrue((self.paths.config_skills_dir / "test-driven-development").is_dir())
-        self.assertTrue((self.paths.config_skills_dir / "agy-scoper").is_dir())
-        self.assertFalse((self.paths.config_skills_dir / "flutter-add-widget-test").exists())
-        self.assertFalse((self.paths.config_skills_dir / "firebase-auth-basics").exists())
-        self.assertTrue((self.paths.library_skills_dir / "flutter-add-widget-test" / "SKILL.md").is_file())
-        self.assertTrue((self.paths.library_skills_dir / "firebase-auth-basics" / "SKILL.md").is_file())
-        self.assertFalse((self.paths.config_plugins_dir / "cloudflare").exists())
-        self.assertTrue((self.paths.library_plugins_dir / "cloudflare" / "plugin.json").is_file())
+        self.assertTrue(self.paths.scoper_config_path.is_file())
+        saved_cfg = json.loads(self.paths.scoper_config_path.read_text(encoding="utf-8"))
+        self.assertIn("core-tdd", saved_cfg["core_skills"])
+        self.assertNotIn("vendor-sdk", saved_cfg["core_skills"])
+        self.assertTrue((self.paths.library_skills_dir / "vendor-sdk" / "SKILL.md").is_file())
+        self.assertFalse((self.paths.config_skills_dir / "vendor-sdk").exists())
 
         undo_result = agy_scoper.execute_undo(self.paths)
         self.assertTrue(undo_result.restored)
-        self.assertEqual(
-            (self.paths.config_skills_dir / "flutter-add-widget-test" / "SKILL.md").read_text(encoding="utf-8"),
-            "# Flutter Test\n",
-        )
-        self.assertEqual(
-            (self.paths.config_skills_dir / "firebase-auth-basics" / "SKILL.md").read_text(encoding="utf-8"),
-            "# Firebase Auth\n",
-        )
-        self.assertTrue((self.paths.config_plugins_dir / "cloudflare" / "plugin.json").is_file())
+        self.assertTrue((self.paths.config_skills_dir / "vendor-sdk" / "SKILL.md").is_file())
+        self.assertTrue((self.paths.config_plugins_dir / "vendor-plugin" / "plugin.json").is_file())
         self.assertEqual(
             self.paths.config_json_path.read_text(encoding="utf-8"),
-            '{"plugins": {"cloudflare": {"enabled": true}}}',
+            '{"plugins": {"vendor-plugin": {"enabled": true}}}',
         )
-        self.assertFalse((self.paths.library_skills_dir / "flutter-add-widget-test").exists())
-        self.assertFalse((self.paths.library_plugins_dir / "cloudflare").exists())
+        self.assertFalse((self.paths.library_skills_dir / "vendor-sdk").exists())
+        self.assertFalse(self.paths.scoper_config_path.exists())
 
 
-class TestProjectScoper(unittest.TestCase):
+class TestDynamicFingerprintAndBM25Scoper(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -185,80 +204,87 @@ class TestProjectScoper(unittest.TestCase):
         self.paths.library_skills_dir.mkdir(parents=True)
         self.paths.library_plugins_dir.mkdir(parents=True)
 
-        # Populate library with representative skills and plugins across 8+ stacks
-        for skill in [
-            "flutter-add-widget-test",
-            "dart-run-static-analysis",
-            "workers-development",
-            "wrangler",
-            "firebase-auth-basics",
-            "frontend-ui-engineering",
-            "json-to-pydantic",
-            "android-cli",
-            "figma-design-to-code",
-            "canva-edit-design",
-            "gemini-api-cli",
-        ]:
-            d = self.paths.library_skills_dir / skill
+        # Populate library with arbitrary skills & plugins (never hardcoded in agy_scoper.py)
+        skills = {
+            "stripe-billing": "Integrate Stripe checkout, subscriptions, and payment webhooks.",
+            "supabase-rls": "Author PostgreSQL row-level security policies for Supabase.",
+            "flutter-layouts": "Build responsive Flutter Dart widget trees and layouts.",
+            "cloudflare-d1": "Query Cloudflare Workers D1 SQLite databases via wrangler.",
+            "pydantic-models": "Generate Python Pydantic schemas and FastAPI validators.",
+        }
+        for name, desc in skills.items():
+            d = self.paths.library_skills_dir / name
             d.mkdir(parents=True)
-            (d / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8")
 
-        for plugin in ["flutter", "cloudflare", "firebase", "figma", "canva", "android-cli-plugin", "gemini-api"]:
-            d = self.paths.library_plugins_dir / plugin
+        plugins = {
+            "payments-pack": ("Stripe billing and subscription helpers", {"stripe-cli": "Stripe CLI webhooks"}),
+            "mobile-pack": ("Flutter and Dart mobile tooling", {"dart-fmt": "Format Dart code"}),
+        }
+        for name, (desc, bundled) in plugins.items():
+            d = self.paths.library_plugins_dir / name
             d.mkdir(parents=True)
-            (d / "plugin.json").write_text(f'{{"name": "{plugin}"}}', encoding="utf-8")
+            (d / "plugin.json").write_text(json.dumps({"name": name, "description": desc}), encoding="utf-8")
+            for sname, sdesc in bundled.items():
+                sd = d / "skills" / sname
+                sd.mkdir(parents=True)
+                (sd / "SKILL.md").write_text(f"---\nname: {sname}\ndescription: {sdesc}\n---\n", encoding="utf-8")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_detect_domains_across_eight_stacks_from_files_and_briefs(self) -> None:
-        cases = [
-            ("flutter_proj", {"pubspec.yaml": "name: app\n"}, "", "flutter"),
-            ("cf_proj", {"wrangler.toml": "name = 'worker'\n"}, "", "cloudflare"),
-            ("fb_proj", {"firebase.json": "{}\n"}, "", "firebase"),
-            ("web_proj", {"package.json": '{"dependencies":{"next":"15.0.0"}}\n'}, "", "web"),
-            ("py_proj", {"pyproject.toml": "[project]\nname='api'\n"}, "", "python"),
-            ("android_proj", {"build.gradle.kts": "plugins {}\n"}, "", "android"),
-            ("design_proj", {"PRD.md": "Use Figma mockups and Canva assets.\n"}, "", "figma"),
-            ("ai_proj", {"PRD.md": "Integrate Gemini API for multimodal chat.\n"}, "", "gemini"),
-        ]
-        for folder, files, brief, expected_domain in cases:
-            proj = self.root / folder
-            proj.mkdir()
-            for fname, content in files.items():
-                (proj / fname).write_text(content, encoding="utf-8")
-            detected = agy_scoper.detect_project_domains(proj, brief_text=brief)
-            self.assertIn(expected_domain, detected, f"Expected {expected_domain} for {folder}, got {detected}")
-
-    def test_scope_preview_and_manifest_generation(self) -> None:
-        proj = self.root / "my_cf_app"
+    def test_extract_project_fingerprint_reads_manifests_and_briefs(self) -> None:
+        proj = self.root / "saas_app"
         proj.mkdir()
-        (proj / "wrangler.jsonc").write_text('{"name": "edge-api"}', encoding="utf-8")
-        (proj / "PRD.md").write_text("Build a Cloudflare Worker with Gemini API and Figma UI.", encoding="utf-8")
+        (proj / "package.json").write_text(
+            json.dumps({"name": "saas-app", "dependencies": {"stripe": "^17.0.0", "@supabase/supabase-js": "^2.0.0"}}),
+            encoding="utf-8",
+        )
+        (proj / "pyproject.toml").write_text(
+            '[project]\nname = "backend"\ndependencies = ["fastapi", "pydantic"]\n',
+            encoding="utf-8",
+        )
+        (proj / "PRD.md").write_text("Build a subscription SaaS with row-level security.", encoding="utf-8")
+
+        fp = agy_scoper.extract_project_fingerprint(proj)
+        self.assertIn("stripe", fp.tokens)
+        self.assertIn("supabase", fp.tokens)
+        self.assertIn("pydantic", fp.tokens)
+        self.assertIn("fastapi", fp.tokens)
+        self.assertTrue(any("package.json" in s for s in fp.sources))
+
+    def test_bm25_ranks_relevant_library_items_with_matched_terms(self) -> None:
+        proj = self.root / "billing_worker"
+        proj.mkdir()
+        (proj / "package.json").write_text(
+            json.dumps({"dependencies": {"stripe": "^17.0.0"}}),
+            encoding="utf-8",
+        )
+        (proj / "PRD.md").write_text("Handle Stripe subscription checkout webhooks.", encoding="utf-8")
 
         plan = agy_scoper.build_scope_plan(self.paths, proj)
-        self.assertIn("workers-development", plan.recommended_skills)
-        self.assertIn("wrangler", plan.recommended_skills)
-        self.assertIn("gemini-api-cli", plan.recommended_skills)
-        self.assertIn("figma-design-to-code", plan.recommended_skills)
-        self.assertIn("cloudflare", plan.recommended_plugins)
-        self.assertIn("gemini-api", plan.recommended_plugins)
-        self.assertIn("figma", plan.recommended_plugins)
+        self.assertGreater(len(plan.skill_matches), 0)
+        top_skill = plan.skill_matches[0]
+        self.assertEqual(top_skill.item.name, "stripe-billing")
+        self.assertGreater(top_skill.score, 0.0)
+        self.assertIn("stripe", top_skill.matched_terms)
+        self.assertNotIn("flutter-layouts", plan.recommended_skills)
 
-        # Declining approval writes nothing
-        declined = agy_scoper.apply_scope_plan(plan, approved=False)
-        self.assertFalse(declined.written)
+        self.assertGreater(len(plan.plugin_matches), 0)
+        self.assertEqual(plan.plugin_matches[0].item.name, "payments-pack")
+
+        # Declining writes nothing; approving writes .agents/ manifests
+        self.assertFalse(agy_scoper.apply_scope_plan(plan, approved=False).written)
         self.assertFalse((proj / ".agents" / "skills.json").exists())
 
-        # Approving writes valid .agents/skills.json and .agents/plugins.json
         applied = agy_scoper.apply_scope_plan(plan, approved=True)
         self.assertTrue(applied.written)
-        skills_json = agy_scoper.json.loads((proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
-        plugins_json = agy_scoper.json.loads((proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
+        skills_json = json.loads((proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+        plugins_json = json.loads((proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
         self.assertEqual(skills_json["entries"][0]["path"], "~/.gemini/library/skills")
-        self.assertIn("workers-development", skills_json["entries"][0]["include_only"])
+        self.assertIn("stripe-billing", skills_json["entries"][0]["include_only"])
         self.assertEqual(plugins_json["entries"][0]["path"], "~/.gemini/library/plugins")
-        self.assertIn("cloudflare", plugins_json["entries"][0]["include_only"])
+        self.assertIn("payments-pack", plugins_json["entries"][0]["include_only"])
 
 
 if __name__ == "__main__":
