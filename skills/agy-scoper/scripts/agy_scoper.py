@@ -1262,10 +1262,11 @@ def build_scope_plan(
     lib_skills = load_skill_catalog(paths.library_skills_dir)
     lib_plugins = load_plugin_catalog(paths.library_plugins_dir)
     disabled = _disabled_plugins(paths.config_json_path)
-    disabled_config_plugins = [
-        p for p in load_plugin_catalog(paths.config_plugins_dir) if p.dir_name in disabled
+    core_plugin_names = set(scoper_cfg.get("core_plugins", [])) if isinstance(scoper_cfg, dict) else set()
+    config_candidate_plugins = [
+        p for p in load_plugin_catalog(paths.config_plugins_dir) if p.dir_name not in core_plugin_names
     ]
-    candidate_plugins = lib_plugins + disabled_config_plugins
+    candidate_plugins = lib_plugins + config_candidate_plugins
 
     skill_matches = score_catalog_bm25(fingerprint.weighted_tokens, lib_skills, top_k=top_k, min_score=min_score)
     plugin_matches = score_catalog_bm25(fingerprint.weighted_tokens, candidate_plugins, top_k=top_k, min_score=min_score)
@@ -1279,7 +1280,7 @@ def build_scope_plan(
         elif match.item.path.parent == paths.config_plugins_dir:
             if discover_skills(match.item.path / "skills"):
                 disabled_skill_paths.append(f"~/.gemini/config/plugins/{match.item.dir_name}/skills")
-            if (match.item.path / "mcp_config.json").is_file():
+            if match.item.dir_name in disabled and (match.item.path / "mcp_config.json").is_file():
                 disabled_mcp_notes.append(match.item.dir_name)
 
     return ScopePlan(
