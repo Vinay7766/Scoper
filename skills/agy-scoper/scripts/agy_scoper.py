@@ -14,6 +14,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import math
 import os
@@ -22,6 +23,7 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 PLUGIN_MARKERS = (
@@ -276,18 +278,56 @@ def load_scoper_config(paths: ScoperPaths) -> Optional[Dict[str, List[str]]]:
     }
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to `path` via a same-directory temp file + os.replace()."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hash_tree(root: Path) -> Dict[str, str]:
+    """Return relative POSIX path -> SHA-256 hex digest for all files under `root`."""
+    if not root.is_dir():
+        return {}
+    hashes: Dict[str, str] = {}
+    for entry in sorted(root.rglob("*")):
+        if entry.is_file():
+            hashes[entry.relative_to(root).as_posix()] = _sha256_file(entry)
+    return hashes
+
+
 def save_scoper_config(
     paths: ScoperPaths,
     core_skills: Sequence[str],
     core_plugins: Sequence[str],
 ) -> Path:
     """Persist user Core vs. Library preferences to `~/.gemini/scoper.json`."""
-    paths.scoper_config_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "core_skills": sorted(set(core_skills)),
         "core_plugins": sorted(set(core_plugins)),
     }
-    paths.scoper_config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(paths.scoper_config_path, json.dumps(payload, indent=2) + "\n")
     return paths.scoper_config_path
 
 
@@ -366,6 +406,7 @@ class UndoResult:
     backup_dir: Optional[Path]
     restored_skills: List[str]
     restored_plugins: List[str]
+    verified_checksums: bool = False
 
 
 def build_migration_plan(
@@ -481,8 +522,7 @@ def _disable_plugins_in_config_json(config_json_path: Path, plugin_names: Iterab
         entry["enabled"] = False
         plugins_map[name] = entry
     data["plugins"] = plugins_map
-    config_json_path.parent.mkdir(parents=True, exist_ok=True)
-    config_json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    _atomic_write_text(config_json_path, json.dumps(data, indent=2) + "\n")
     return names
 
 
@@ -504,7 +544,8 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
     scoper_existed = paths.scoper_config_path.is_file()
     _copy_if_exists(paths.scoper_config_path, plan.backup_dir / "scoper.json")
 
-    # Write pre-flight manifest so auto-rollback/undo always knows what was planned
+    # Write pre-flight manifest with SHA-256 checksums so auto-rollback/undo can verify integrity
+    checksums = _hash_tree(backup_config)
     manifest = {
         "timestamp": plan.timestamp,
         "status": "in_progress",
@@ -512,8 +553,9 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
         "moved_plugins": [],
         "disabled_plugins": [p.dir_name for p in plan.classification.library_plugins],
         "scoper_existed": scoper_existed,
+        "checksums": checksums,
     }
-    (plan.backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _atomic_write_text(plan.backup_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
     try:
         moved_skills = _move_items(plan.classification.library_skills, paths.library_skills_dir)
@@ -530,7 +572,7 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
 
         manifest["status"] = "completed"
         manifest["moved_skills"] = moved_skills
-        (plan.backup_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        _atomic_write_text(plan.backup_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
         return MigrationResult(
             executed=True,
@@ -591,11 +633,15 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     moved_skills: List[str] = []
     moved_plugins: List[str] = []
     scoper_existed = False
+    checksums: Dict[str, str] = {}
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         moved_skills = list(manifest.get("moved_skills", []))
         moved_plugins = list(manifest.get("moved_plugins", []))
         scoper_existed = bool(manifest.get("scoper_existed", False))
+        raw_checksums = manifest.get("checksums")
+        if isinstance(raw_checksums, dict):
+            checksums = {str(k): str(v) for k, v in raw_checksums.items()}
 
     backup_scoper_json = backup_dir / "scoper.json"
     if scoper_existed and backup_scoper_json.is_file():
@@ -612,11 +658,20 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         if target.exists():
             _rmtree_force(target)
 
+    verified = False
+    if checksums:
+        for rel_posix, expected_hash in checksums.items():
+            restored_file = paths.config_dir / Path(rel_posix)
+            if not restored_file.is_file() or _sha256_file(restored_file) != expected_hash:
+                raise RuntimeError(f"Backup checksum verification failed for {rel_posix}")
+        verified = True
+
     return UndoResult(
         restored=True,
         backup_dir=backup_dir,
         restored_skills=moved_skills,
         restored_plugins=moved_plugins,
+        verified_checksums=verified,
     )
 
 
@@ -787,6 +842,7 @@ def score_catalog_bm25(
     k1: float = 1.5,
     b: float = 0.75,
     relative_cutoff: float = 0.52,
+    min_keep: int = 2,
 ) -> List[ScoredMatch]:
     """Rank catalog items against `query_tokens` using pure-Python BM25."""
     if not query_tokens or not catalog:
@@ -829,8 +885,18 @@ def score_catalog_bm25(
     matches.sort(key=lambda m: (-m.score, m.item.dir_name.lower()))
     if matches and relative_cutoff > 0:
         threshold = matches[0].score * relative_cutoff
-        matches = [m for m in matches if m.score >= threshold]
+        filtered = [m for m in matches if m.score >= threshold]
+        matches = filtered if len(filtered) >= min_keep else matches[:min_keep]
     return matches[:top_k]
+
+
+def compute_fingerprint_hash(fingerprint: ProjectFingerprint) -> str:
+    """Compute a deterministic SHA-256 hash of a project's extracted fingerprint."""
+    payload = json.dumps(
+        {"sources": list(fingerprint.sources), "tokens": list(fingerprint.tokens)},
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -965,7 +1031,7 @@ def _render_manifest(library_subpath: str, items: Sequence[str]) -> str:
 
 
 def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResult:
-    """Write `.agents/skills.json` and `.agents/plugins.json` if approved."""
+    """Write `.agents/skills.json`, `.agents/plugins.json`, and `.agents/agy-scoper.json` if approved."""
     if not approved:
         return ScopeApplyResult(written=False, skills_json_path=None, plugins_json_path=None)
 
@@ -974,15 +1040,24 @@ def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResul
 
     skills_path = agents_dir / "skills.json"
     plugins_path = agents_dir / "plugins.json"
+    scoper_state_path = agents_dir / "agy-scoper.json"
 
-    skills_path.write_text(
+    _atomic_write_text(
+        skills_path,
         _render_skills_manifest(plan.recommended_skills, plan.disabled_plugin_skill_paths),
-        encoding="utf-8",
     )
-    plugins_path.write_text(
+    _atomic_write_text(
+        plugins_path,
         _render_manifest("~/.gemini/library/plugins", plan.library_recommended_plugins),
-        encoding="utf-8",
     )
+    state_payload = {
+        "fingerprint_sha256": compute_fingerprint_hash(plan.fingerprint),
+        "sources": list(plan.fingerprint.sources),
+        "recommended_skills": list(plan.recommended_skills),
+        "recommended_plugins": list(plan.recommended_plugins),
+        "disabled_plugin_skill_paths": list(plan.disabled_plugin_skill_paths),
+    }
+    _atomic_write_text(scoper_state_path, json.dumps(state_payload, indent=2) + "\n")
     return ScopeApplyResult(
         written=True,
         skills_json_path=skills_path,
@@ -1006,7 +1081,7 @@ class BudgetItem:
 
 @dataclass(frozen=True)
 class BudgetReport:
-    """Summary of active customization footprint and potential budget overflow."""
+    """Summary of active customization footprint, budget overflow, and scope drift."""
 
     global_skill_count: int
     global_plugin_count: int
@@ -1017,6 +1092,8 @@ class BudgetReport:
     budget_limit_chars: int
     budget_warning: bool
     heavy_items: List[BudgetItem]
+    scope_drift: bool = False
+    scope_drift_details: str = ""
 
 
 def _disabled_plugins(config_json_path: Path) -> Set[str]:
@@ -1078,6 +1155,8 @@ def audit_budget(
 
     ws_skill_count = 0
     ws_plugin_count = 0
+    scope_drift = False
+    scope_drift_details = ""
     if project_dir is not None:
         ws_skill_names = _read_workspace_include_only(project_dir / ".agents" / "skills.json")
         ws_plugin_names = _read_workspace_include_only(project_dir / ".agents" / "plugins.json")
@@ -1087,6 +1166,19 @@ def audit_budget(
         ws_plugin_count = len(ws_plugins)
         items.extend(_to_budget_item("workspace", s) for s in ws_skills)
         items.extend(_to_budget_item("workspace", p) for p in ws_plugins)
+
+        scoper_state_path = project_dir / ".agents" / "agy-scoper.json"
+        if scoper_state_path.is_file():
+            try:
+                saved_state = json.loads(scoper_state_path.read_text(encoding="utf-8", errors="ignore"))
+                saved_hash = saved_state.get("fingerprint_sha256")
+                if isinstance(saved_hash, str) and saved_hash:
+                    current_hash = compute_fingerprint_hash(extract_project_fingerprint(project_dir))
+                    if current_hash != saved_hash:
+                        scope_drift = True
+                        scope_drift_details = "Scope drift detected — re-run `scope` to refresh .agents/ manifests."
+            except json.JSONDecodeError:
+                pass
 
     total_chars = sum(i.chars for i in items)
     heavy_items = sorted(items, key=lambda i: (-i.chars, i.name.lower()))[:10]
@@ -1101,6 +1193,8 @@ def audit_budget(
         budget_limit_chars=budget_limit_chars,
         budget_warning=total_chars > budget_limit_chars,
         heavy_items=heavy_items,
+        scope_drift=scope_drift,
+        scope_drift_details=scope_drift_details,
     )
 
 
@@ -1117,6 +1211,8 @@ def format_budget_report(report: BudgetReport) -> str:
         lines.append("WARNING: Active footprint exceeds budget threshold; consider running `migrate`.")
     else:
         lines.append("OK: Active footprint is within budget threshold.")
+    if report.scope_drift:
+        lines.append(f"DRIFT WARNING: {report.scope_drift_details}")
 
     if report.heavy_items:
         lines.append("")

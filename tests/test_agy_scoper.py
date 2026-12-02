@@ -452,5 +452,132 @@ class TestPluginPackaging(unittest.TestCase):
         self.assertIn("BM25", skill_item.description)
 
 
+class TestHardeningAndEdgeCases(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_atomic_write_text_replaces_target_cleanly(self) -> None:
+        target = self.root / "nested" / "config.json"
+        agy_scoper._atomic_write_text(target, '{"v": 1}\n')
+        agy_scoper._atomic_write_text(target, '{"v": 2}\n')
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"v": 2}\n')
+        leftovers = [p for p in target.parent.iterdir() if p.name.startswith(".tmp_")]
+        self.assertEqual(leftovers, [])
+
+    def test_malformed_yaml_frontmatter_and_duplicate_skill_names(self) -> None:
+        # Malformed unclosed frontmatter should not crash
+        s_bad = self.paths.library_skills_dir / "broken-yaml"
+        s_bad.mkdir()
+        (s_bad / "SKILL.md").write_text("---\nname: broken\nno closing fence\nSummary line here.\n", encoding="utf-8")
+        item = agy_scoper.parse_skill_metadata(s_bad)
+        self.assertEqual(item.dir_name, "broken-yaml")
+        self.assertTrue(len(item.searchable_text) > 0)
+
+        # Two directories declaring the same frontmatter name should both remain distinct by dir_name
+        for dname, desc in (("alpha-copy", "Cloudflare worker alpha"), ("beta-copy", "Cloudflare worker beta")):
+            d = self.paths.library_skills_dir / dname
+            d.mkdir()
+            (d / "SKILL.md").write_text(f"---\nname: shared-name\ndescription: {desc}\n---\n", encoding="utf-8")
+
+        catalog = agy_scoper.load_skill_catalog(self.paths.library_skills_dir)
+        dir_names = {c.dir_name for c in catalog}
+        self.assertIn("alpha-copy", dir_names)
+        self.assertIn("beta-copy", dir_names)
+
+    def test_bm25_min_keep_floor_on_sparse_repo(self) -> None:
+        # Sparse repo with only a single dependency; 1st match scores much higher than 2nd
+        for name, desc in (
+            ("python-exact", "Python python python pydantic fastapi"),
+            ("python-helper", "Python linting helper"),
+            ("unrelated-rust", "Cargo rust crate"),
+        ):
+            d = self.paths.library_skills_dir / name
+            d.mkdir()
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8")
+
+        catalog = agy_scoper.load_skill_catalog(self.paths.library_skills_dir)
+        matches = agy_scoper.score_catalog_bm25(
+            ["python", "python", "pydantic", "fastapi"],
+            catalog,
+            top_k=5,
+            min_score=0.5,
+            relative_cutoff=0.95,
+            min_keep=2,
+        )
+        self.assertEqual(len(matches), 2)
+        self.assertEqual([m.item.dir_name for m in matches], ["python-exact", "python-helper"])
+
+    def test_scope_drift_detection_and_sha256_backup_verification(self) -> None:
+        # Setup global skill + migrate with SHA-256 checksums
+        s = self.paths.config_skills_dir / "vendor-x"
+        s.mkdir()
+        (s / "SKILL.md").write_text("---\nname: vendor-x\ndescription: VendorX cloud SDK.\n---\n", encoding="utf-8")
+        self.paths.config_json_path.write_text('{"plugins": {}}', encoding="utf-8")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-185000")
+        mig_res = agy_scoper.execute_migration(plan, approved=True)
+        self.assertTrue(mig_res.executed)
+        manifest = json.loads((plan.backup_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("checksums", manifest)
+        self.assertGreater(len(manifest["checksums"]), 0)
+
+        # Scope a project and verify .agents/agy-scoper.json is written
+        proj = self.root / "drift_proj"
+        proj.mkdir()
+        (proj / "package.json").write_text(json.dumps({"dependencies": {"vendorx": "1.0.0"}}), encoding="utf-8")
+        scope_plan = agy_scoper.build_scope_plan(self.paths, proj)
+        agy_scoper.apply_scope_plan(scope_plan, approved=True)
+        self.assertTrue((proj / ".agents" / "agy-scoper.json").is_file())
+
+        # No drift initially
+        report_clean = agy_scoper.audit_budget(self.paths, project_dir=proj)
+        self.assertFalse(report_clean.scope_drift)
+
+        # Modify package.json -> drift detected
+        (proj / "package.json").write_text(
+            json.dumps({"dependencies": {"vendorx": "1.0.0", "stripe": "17.0.0"}}),
+            encoding="utf-8",
+        )
+        report_drift = agy_scoper.audit_budget(self.paths, project_dir=proj)
+        self.assertTrue(report_drift.scope_drift)
+        self.assertIn("Scope drift detected", agy_scoper.format_budget_report(report_drift))
+
+        # Undo verifies checksums
+        undo_res = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo_res.restored)
+        self.assertTrue(undo_res.verified_checksums)
+
+    def test_interrupted_migration_triggers_auto_rollback(self) -> None:
+        s = self.paths.config_skills_dir / "vendor-y"
+        s.mkdir()
+        (s / "SKILL.md").write_text("---\nname: vendor-y\ndescription: VendorY SDK.\n---\n", encoding="utf-8")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-185100")
+        orig_save = agy_scoper.save_scoper_config
+
+        def _boom(*args, **kwargs):
+            raise OSError("simulated disk error")
+
+        agy_scoper.save_scoper_config = _boom
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                agy_scoper.execute_migration(plan, approved=True)
+            self.assertIn("automatically rolled back", str(ctx.exception))
+            self.assertTrue((self.paths.config_skills_dir / "vendor-y" / "SKILL.md").is_file())
+            self.assertFalse((self.paths.library_skills_dir / "vendor-y").exists())
+        finally:
+            agy_scoper.save_scoper_config = orig_save
+
+
 if __name__ == "__main__":
     unittest.main()
