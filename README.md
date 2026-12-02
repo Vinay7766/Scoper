@@ -61,6 +61,17 @@ Use `--expand-home` to write absolute paths instead of `~/...` if your environme
 - [ ] Confirm `include_only` loads only the listed skills.
 - [ ] Confirm `"_managed_by": "agy-scoper"` does not cause a schema error in `.agents/skills.json`.
 
+## Results
+
+Evaluated on a synthetic 20-skill / 6-plugin fixture (`python tests/eval_scope.py`):
+
+| Project | Chosen Skills & Plugins | Precision | Recall | Chars (Before -> After) |
+| :--- | :--- | ---: | ---: | ---: |
+| Flutter + Firebase | firebase, firebase-auth, firestore-queries, flutter | 1.00 | 0.57 | 1964 -> 370 |
+| Cloudflare Worker TS | cloudflare, workers-edge, wrangler-deploy | 1.00 | 0.75 | 1964 -> 289 |
+| Python CLI | cli-argparse, firebase, pydantic-schemas, python-dev | 0.75 | 0.75 | 1964 -> 347 |
+| Empty Repo (README only) | readme-docs | 1.00 | 1.00 | 1964 -> 132 |
+
 ## Running Tests
 ```bash
 python -m unittest discover -s tests -v

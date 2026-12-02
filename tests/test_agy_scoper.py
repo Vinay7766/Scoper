@@ -900,9 +900,10 @@ class TestPartBAndPartC(unittest.TestCase):
 
     def test_b6_no_hyphenated_script_name_in_repo_and_skill_md_script_exists(self) -> None:
         repo_root = Path(__file__).resolve().parent.parent
+        forbidden = "agy" + "-scoper.py"
         for rel in ("README.md", "skills/agy-scoper/SKILL.md", "rules/AGENTS.md"):
             content = (repo_root / rel).read_text(encoding="utf-8")
-            self.assertNotIn("agy-scoper.py", content, f"Found stale agy-scoper.py in {rel}")
+            self.assertNotIn(forbidden, content, f"Found stale {forbidden} in {rel}")
         skill_md = (repo_root / "skills" / "agy-scoper" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("agy_scoper.py", skill_md)
         self.assertTrue((repo_root / "skills" / "agy-scoper" / "scripts" / "agy_scoper.py").is_file())
