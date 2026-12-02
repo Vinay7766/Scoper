@@ -17,15 +17,15 @@ Installing multiple Antigravity plugins and skill packs causes every session to 
 ### As an Antigravity Plugin (Recommended)
 Clone this repository into your Antigravity plugins directory (or register its path in `~/.gemini/config/plugins.json`):
 ```bash
-git clone https://github.com/<your-username>/agy-scoper.git ~/.gemini/config/plugins/agy-scoper
+git clone https://github.com/Vinay7766/Scoper.git ~/.gemini/config/plugins/agy-scoper
 ```
 Once installed, `rules/AGENTS.md` automatically reminds the agent to scope your project right after `PRD.md` is finalized.
 
 ### Standalone CLI
 Clone anywhere and run with Python 3.9+ (no `pip install` needed):
 ```bash
-git clone https://github.com/<your-username>/agy-scoper.git
-cd agy-scoper
+git clone https://github.com/Vinay7766/Scoper.git
+cd Scoper
 ```
 
 ## Quick Start
