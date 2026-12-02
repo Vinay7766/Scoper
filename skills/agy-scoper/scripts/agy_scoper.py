@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import json
@@ -24,7 +24,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 PLUGIN_MARKERS = (
     Path("plugin.json"),
@@ -337,7 +337,12 @@ def _is_suggested_core(item: CatalogItem) -> bool:
     if item.kind == "plugin":
         return False
     lowered = item.searchable_text.lower()
-    return any(term in lowered for term in WORKFLOW_SIGNAL_TERMS)
+    stemmed_signals = {_stem(t) for t in WORKFLOW_SIGNAL_TERMS if "-" not in t}
+    matched: Set[str] = set(tokenize(item.searchable_text)) & stemmed_signals
+    for hyphenated in (t for t in WORKFLOW_SIGNAL_TERMS if "-" in t):
+        if re.search(rf"\b{re.escape(hyphenated)}\b", lowered):
+            matched.add(hyphenated)
+    return len(matched) >= 2
 
 
 def classify_items(
@@ -500,7 +505,7 @@ def _move_items(items: Iterable[CatalogItem], target_root: Path) -> List[str]:
 
 
 def _disable_plugins_in_config_json(config_json_path: Path, plugin_names: Iterable[str]) -> List[str]:
-    """Disable non-core plugins in `config.json` without moving locked plugin folders."""
+    """Disable non-core plugins in `config.json` without losing unrelated keys."""
     names = list(plugin_names)
     if not names:
         return []
@@ -508,13 +513,16 @@ def _disable_plugins_in_config_json(config_json_path: Path, plugin_names: Iterab
     if config_json_path.is_file():
         try:
             loaded = json.loads(config_json_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                data = loaded
-        except json.JSONDecodeError:
-            data = {}
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"{config_json_path} is not valid JSON; refusing to modify it.") from exc
+        if not isinstance(loaded, dict):
+            raise RuntimeError(f"{config_json_path} must contain a top-level JSON object; refusing to modify it.")
+        data = loaded
     plugins_map = data.get("plugins")
-    if not isinstance(plugins_map, dict):
+    if plugins_map is None:
         plugins_map = {}
+    elif not isinstance(plugins_map, dict):
+        raise RuntimeError(f"{config_json_path} 'plugins' field must be a JSON object; refusing to modify it.")
     for name in names:
         entry = plugins_map.get(name)
         if not isinstance(entry, dict):
@@ -675,18 +683,56 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     )
 
 
+STEM_EXCEPTIONS = frozenset(
+    {
+        "aws", "css", "devops", "https", "ios", "linux", "macos", "nextjs",
+        "postgres", "redis", "tailwindcss", "windows",
+    }
+)
+
+
+def _stem(token: str) -> str:
+    """Apply lightweight deterministic suffix stripping for BM25 matching.
+
+    Rules (in order):
+    - `ies` -> `y` when stem >= 3 chars
+    - `ing` -> `` when stem >= 3 chars
+    - `ed` -> `` when stem >= 3 chars
+    - `es` -> `` only when token > 4 chars and stem >= 3 chars
+    - `s` -> `` only when token > 4 chars, not ending in `ss`, and stem >= 3 chars
+    Short tokens (<= 4 chars for s/es) and `STEM_EXCEPTIONS` are left intact.
+    """
+    if token in STEM_EXCEPTIONS:
+        return token
+    if token.endswith("ies") and len(token) - 3 >= 3:
+        return token[:-3] + "y"
+    if token.endswith("ing") and len(token) - 3 >= 3:
+        return token[:-3]
+    if token.endswith("ed") and len(token) - 2 >= 3:
+        return token[:-2]
+    if len(token) > 4 and token.endswith("es") and len(token) - 2 >= 3:
+        return token[:-2]
+    if len(token) > 4 and token.endswith("s") and not token.endswith("ss") and len(token) - 1 >= 3:
+        return token[:-1]
+    return token
+
+
 def tokenize(text: str) -> List[str]:
-    """Lowercase alphanumeric tokenization splitting hyphens, underscores, and slashes."""
+    """Lowercase alphanumeric tokenization with lightweight suffix stemming."""
     raw = re.findall(r"[a-z0-9]+", text.lower())
-    return [tok for tok in raw if len(tok) > 1 and not tok.isdigit() and tok not in STOPWORDS]
+    return [_stem(tok) for tok in raw if len(tok) > 1 and not tok.isdigit() and tok not in STOPWORDS]
 
 
 @dataclass(frozen=True)
 class ProjectFingerprint:
-    """Extracted query tokens and source descriptions for a project."""
+    """Extracted query tokens, weighted terms, and source descriptions for a project."""
 
     tokens: List[str]
     sources: List[str]
+    structural_tokens: List[str] = field(default_factory=list)
+    structural_sources: List[str] = field(default_factory=list)
+    prose_tokens: List[str] = field(default_factory=list)
+    weighted_tokens: Dict[str, float] = field(default_factory=dict)
 
 
 def _extract_json_manifest_tokens(path: Path) -> List[str]:
@@ -770,26 +816,47 @@ def _scan_codebase_structure(project_dir: Path, max_depth: int = 3) -> Tuple[Lis
     return dir_tokens, sorted(lang_set)
 
 
+def _merge_weights(target: Dict[str, float], terms: Iterable[str], weight: float) -> None:
+    for term in terms:
+        if weight > target.get(term, 0.0):
+            target[term] = weight
+
+
 def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> ProjectFingerprint:
-    """Extract dynamic project context weighting codebase signals above prose."""
+    """Extract dynamic project context with explicit per-source weights."""
     tokens: List[str] = []
     sources: List[str] = []
+    structural_tokens: List[str] = []
+    structural_sources: List[str] = []
+    weighted: Dict[str, float] = {}
 
     dir_tokens, lang_tokens = _scan_codebase_structure(project_dir)
     if dir_tokens:
-        tokens.extend(dir_tokens * 5)
-        sources.append(f"dirs:{','.join(sorted(set(dir_tokens)))}")
+        src = f"dirs:{','.join(sorted(set(dir_tokens)))}"
+        sources.append(src)
+        structural_sources.append(src)
+        structural_tokens.extend(sorted(set(dir_tokens)))
+        tokens.extend(dir_tokens * 2)
+        _merge_weights(weighted, dir_tokens, 2.0)
     if lang_tokens:
-        tokens.extend(lang_tokens * 5)
-        sources.append(f"langs:{','.join(lang_tokens)}")
+        src = f"langs:{','.join(lang_tokens)}"
+        sources.append(src)
+        structural_sources.append(src)
+        structural_tokens.extend(lang_tokens)
+        tokens.extend(lang_tokens * 3)
+        _merge_weights(weighted, lang_tokens, 3.0)
 
     json_manifests = ("package.json", "firebase.json", ".firebaserc", "wrangler.json", "wrangler.jsonc", "mcp_config.json")
     for fname in json_manifests:
         fpath = project_dir / fname
         if fpath.is_file():
             extracted = _extract_json_manifest_tokens(fpath)
+            src = f"manifest:{fname}"
+            sources.append(src)
+            structural_sources.append(src)
+            structural_tokens.extend(sorted(set(extracted)))
             tokens.extend(extracted * 4)
-            sources.append(f"manifest:{fname}")
+            _merge_weights(weighted, extracted, 4.0)
 
     text_manifests = (
         "pubspec.yaml",
@@ -806,8 +873,12 @@ def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> Proj
         fpath = project_dir / fname
         if fpath.is_file():
             extracted = _extract_text_manifest_tokens(fpath)
+            src = f"manifest:{fname}"
+            sources.append(src)
+            structural_sources.append(src)
+            structural_tokens.extend(sorted(set(extracted)))
             tokens.extend(extracted * 4)
-            sources.append(f"manifest:{fname}")
+            _merge_weights(weighted, extracted, 4.0)
 
     prose_terms: Set[str] = set()
     for fname in BRIEF_FILES:
@@ -820,9 +891,18 @@ def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> Proj
         prose_terms.update(tokenize(brief_text))
         sources.append("brief:inline")
 
-    tokens.extend(sorted(prose_terms))
+    sorted_prose = sorted(prose_terms)
+    tokens.extend(sorted_prose)
+    _merge_weights(weighted, sorted_prose, 1.0)
 
-    return ProjectFingerprint(tokens=tokens, sources=sources)
+    return ProjectFingerprint(
+        tokens=tokens,
+        sources=sources,
+        structural_tokens=sorted(set(structural_tokens)),
+        structural_sources=structural_sources,
+        prose_tokens=sorted_prose,
+        weighted_tokens=weighted,
+    )
 
 
 @dataclass(frozen=True)
@@ -835,7 +915,7 @@ class ScoredMatch:
 
 
 def score_catalog_bm25(
-    query_tokens: Sequence[str],
+    query_tokens: Union[Sequence[str], Mapping[str, float]],
     catalog: Sequence[CatalogItem],
     top_k: int = 5,
     min_score: float = 1.5,
@@ -844,8 +924,16 @@ def score_catalog_bm25(
     relative_cutoff: float = 0.52,
     min_keep: int = 2,
 ) -> List[ScoredMatch]:
-    """Rank catalog items against `query_tokens` using pure-Python BM25."""
+    """Rank catalog items against `query_tokens` (sequence or weighted map) using BM25."""
     if not query_tokens or not catalog:
+        return []
+
+    if isinstance(query_tokens, Mapping):
+        query_weights: Dict[str, float] = {k: float(v) for k, v in query_tokens.items() if float(v) > 0}
+    else:
+        query_weights = {k: float(min(v, 3)) for k, v in Counter(query_tokens).items()}
+
+    if not query_weights:
         return []
 
     docs_tokens: List[List[str]] = [tokenize(item.searchable_text) for item in catalog]
@@ -861,14 +949,13 @@ def score_catalog_bm25(
         for term in tf:
             df[term] += 1
 
-    query_tf = Counter(query_tokens)
     matches: List[ScoredMatch] = []
 
     for item, dt, tf in zip(catalog, docs_tokens, doc_tfs):
         dl = len(dt)
         score = 0.0
         matched: List[str] = []
-        for q_term, q_freq in query_tf.items():
+        for q_term, q_weight in query_weights.items():
             term_tf = tf.get(q_term, 0)
             if term_tf == 0:
                 continue
@@ -877,7 +964,7 @@ def score_catalog_bm25(
             idf = math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
             denom = term_tf + k1 * (1.0 - b + b * (dl / avgdl))
             tf_norm = (term_tf * (k1 + 1.0)) / denom
-            score += idf * tf_norm * min(q_freq, 3)
+            score += idf * tf_norm * q_weight
 
         if score >= min_score and matched:
             matches.append(ScoredMatch(item=item, score=round(score, 4), matched_terms=sorted(set(matched))))
@@ -891,9 +978,12 @@ def score_catalog_bm25(
 
 
 def compute_fingerprint_hash(fingerprint: ProjectFingerprint) -> str:
-    """Compute a deterministic SHA-256 hash of a project's extracted fingerprint."""
+    """Compute a deterministic SHA-256 hash of structural project signals only (excludes prose)."""
     payload = json.dumps(
-        {"sources": list(fingerprint.sources), "tokens": list(fingerprint.tokens)},
+        {
+            "sources": list(fingerprint.structural_sources),
+            "tokens": list(fingerprint.structural_tokens),
+        },
         sort_keys=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -942,8 +1032,8 @@ def build_scope_plan(
     ]
     candidate_plugins = lib_plugins + disabled_config_plugins
 
-    skill_matches = score_catalog_bm25(fingerprint.tokens, lib_skills, top_k=top_k, min_score=min_score)
-    plugin_matches = score_catalog_bm25(fingerprint.tokens, candidate_plugins, top_k=top_k, min_score=min_score)
+    skill_matches = score_catalog_bm25(fingerprint.weighted_tokens, lib_skills, top_k=top_k, min_score=min_score)
+    plugin_matches = score_catalog_bm25(fingerprint.weighted_tokens, candidate_plugins, top_k=top_k, min_score=min_score)
 
     lib_plugin_names: List[str] = []
     disabled_skill_paths: List[str] = []
@@ -1001,33 +1091,73 @@ def format_scope_preview(plan: ScopePlan) -> str:
     return "\n".join(lines)
 
 
-def _render_skills_manifest(
+def _build_skills_entries(
     recommended_skills: Sequence[str],
     disabled_plugin_skill_paths: Sequence[str],
-) -> str:
-    entries = []
+) -> List[Dict[str, object]]:
+    entries: List[Dict[str, object]] = []
     if recommended_skills:
         entries.append(
             {
                 "path": "~/.gemini/library/skills",
                 "include_only": list(recommended_skills),
+                "_managed_by": "agy-scoper",
             }
         )
     for skill_path in disabled_plugin_skill_paths:
-        entries.append({"path": skill_path})
-    return json.dumps({"entries": entries}, indent=2) + "\n"
+        entries.append({"path": skill_path, "_managed_by": "agy-scoper"})
+    return entries
 
 
-def _render_manifest(library_subpath: str, items: Sequence[str]) -> str:
-    entries = []
-    if items:
-        entries.append(
-            {
-                "path": library_subpath,
-                "include_only": list(items),
-            }
-        )
-    return json.dumps({"entries": entries}, indent=2) + "\n"
+def _build_plugin_entries(library_subpath: str, items: Sequence[str]) -> List[Dict[str, object]]:
+    if not items:
+        return []
+    return [
+        {
+            "path": library_subpath,
+            "include_only": list(items),
+            "_managed_by": "agy-scoper",
+        }
+    ]
+
+
+def _merge_managed_manifest(
+    manifest_path: Path,
+    managed_entries: List[Dict[str, object]],
+    backup_dir: Path,
+    timestamp: str,
+) -> bool:
+    """Merge managed entries into `manifest_path`, preserving user-authored entries.
+
+    Returns True if `manifest_path` was written, False if skipped (e.g. no matches over existing file).
+    """
+    if manifest_path.is_file():
+        raw = manifest_path.read_text(encoding="utf-8")
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"{manifest_path} is not valid JSON; refusing to overwrite it.") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(f"{manifest_path} must contain a top-level JSON object; refusing to overwrite it.")
+        existing_entries = data.get("entries", [])
+        if not isinstance(existing_entries, list):
+            raise RuntimeError(f"{manifest_path} 'entries' must be a list; refusing to overwrite it.")
+        if not managed_entries:
+            return False
+
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(manifest_path, backup_dir / f"{manifest_path.name}.{timestamp}.bak")
+
+        preserved = [
+            e for e in existing_entries
+            if not (isinstance(e, dict) and e.get("_managed_by") == "agy-scoper")
+        ]
+        data["entries"] = preserved + managed_entries
+        _atomic_write_text(manifest_path, json.dumps(data, indent=2) + "\n")
+        return True
+
+    _atomic_write_text(manifest_path, json.dumps({"entries": managed_entries}, indent=2) + "\n")
+    return True
 
 
 def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResult:
@@ -1037,31 +1167,32 @@ def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResul
 
     agents_dir = plan.project_dir / ".agents"
     agents_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir = agents_dir / ".agy-scoper-backup"
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     skills_path = agents_dir / "skills.json"
     plugins_path = agents_dir / "plugins.json"
     scoper_state_path = agents_dir / "agy-scoper.json"
 
-    _atomic_write_text(
-        skills_path,
-        _render_skills_manifest(plan.recommended_skills, plan.disabled_plugin_skill_paths),
-    )
-    _atomic_write_text(
-        plugins_path,
-        _render_manifest("~/.gemini/library/plugins", plan.library_recommended_plugins),
-    )
+    skills_entries = _build_skills_entries(plan.recommended_skills, plan.disabled_plugin_skill_paths)
+    plugin_entries = _build_plugin_entries("~/.gemini/library/plugins", plan.library_recommended_plugins)
+
+    wrote_skills = _merge_managed_manifest(skills_path, skills_entries, backup_dir, ts)
+    wrote_plugins = _merge_managed_manifest(plugins_path, plugin_entries, backup_dir, ts)
+
     state_payload = {
+        "schema_version": 2,
         "fingerprint_sha256": compute_fingerprint_hash(plan.fingerprint),
-        "sources": list(plan.fingerprint.sources),
+        "sources": list(plan.fingerprint.structural_sources),
         "recommended_skills": list(plan.recommended_skills),
         "recommended_plugins": list(plan.recommended_plugins),
         "disabled_plugin_skill_paths": list(plan.disabled_plugin_skill_paths),
     }
     _atomic_write_text(scoper_state_path, json.dumps(state_payload, indent=2) + "\n")
     return ScopeApplyResult(
-        written=True,
-        skills_json_path=skills_path,
-        plugins_json_path=plugins_path,
+        written=wrote_skills or wrote_plugins,
+        skills_json_path=skills_path if wrote_skills else None,
+        plugins_json_path=plugins_path if wrote_plugins else None,
     )
 
 
@@ -1172,7 +1303,8 @@ def audit_budget(
             try:
                 saved_state = json.loads(scoper_state_path.read_text(encoding="utf-8", errors="ignore"))
                 saved_hash = saved_state.get("fingerprint_sha256")
-                if isinstance(saved_hash, str) and saved_hash:
+                schema_ver = saved_state.get("schema_version", 1)
+                if schema_ver == 2 and isinstance(saved_hash, str) and saved_hash:
                     current_hash = compute_fingerprint_hash(extract_project_fingerprint(project_dir))
                     if current_hash != saved_hash:
                         scope_drift = True

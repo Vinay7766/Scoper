@@ -367,9 +367,9 @@ class TestDynamicFingerprintAndBM25Scoper(unittest.TestCase):
         )
 
         fp = agy_scoper.extract_project_fingerprint(proj)
-        # Python & tests signals should appear multiple times (from extension + manifest + dir)
-        self.assertGreater(fp.tokens.count("python"), fp.tokens.count("flutter"))
-        self.assertIn("tests", fp.tokens)
+        # Python & tests signals should appear in weighted tokens (tests stems to test via A6)
+        self.assertGreater(fp.weighted_tokens["python"], fp.weighted_tokens["flutter"])
+        self.assertIn("test", fp.tokens)
 
 
 class TestBudgetAuditAndCLI(unittest.TestCase):
@@ -577,6 +577,192 @@ class TestHardeningAndEdgeCases(unittest.TestCase):
             self.assertFalse((self.paths.library_skills_dir / "vendor-y").exists())
         finally:
             agy_scoper.save_scoper_config = orig_save
+
+
+class TestPartABugFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_a1_suggested_core_whole_tokens_and_min_two_terms(self) -> None:
+        items = [
+            ("flutter-ui", "Build specific Flutter widgets"),
+            ("doc-handler", "Handle digital documents"),
+            ("core-dev", "Test-driven development workflow with git commits"),
+            ("agy-scoper", "Scope project skills"),
+        ]
+        for name, desc in items:
+            d = self.paths.config_skills_dir / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8")
+
+        res = agy_scoper.classify_items(self.paths)
+        core_names = {s.dir_name for s in res.core_skills}
+        self.assertNotIn("flutter-ui", core_names)
+        self.assertNotIn("doc-handler", core_names)
+        self.assertIn("core-dev", core_names)
+        self.assertIn("agy-scoper", core_names)
+
+    def test_a2_scope_preserves_custom_entries_backups_and_aborts_bad_json(self) -> None:
+        s = self.paths.library_skills_dir / "stripe-billing"
+        s.mkdir()
+        (s / "SKILL.md").write_text("---\nname: stripe-billing\ndescription: Stripe payments\n---\n", encoding="utf-8")
+
+        proj = self.root / "proj_a2"
+        proj.mkdir()
+        (proj / "package.json").write_text(json.dumps({"dependencies": {"stripe": "1.0.0"}}), encoding="utf-8")
+        agents_dir = proj / ".agents"
+        agents_dir.mkdir()
+        skills_json_path = agents_dir / "skills.json"
+        skills_json_path.write_text(
+            json.dumps({"entries": [{"path": "./my-skills"}]}),
+            encoding="utf-8",
+        )
+
+        plan = agy_scoper.build_scope_plan(self.paths, proj)
+        res = agy_scoper.apply_scope_plan(plan, approved=True)
+        self.assertTrue(res.written)
+
+        # Backup created
+        backup_dir = agents_dir / ".agy-scoper-backup"
+        self.assertTrue(backup_dir.is_dir())
+        self.assertTrue(any(p.name.startswith("skills.json.") and p.name.endswith(".bak") for p in backup_dir.iterdir()))
+
+        # Custom entry preserved alongside managed entry
+        data1 = json.loads(skills_json_path.read_text(encoding="utf-8"))
+        paths1 = [e["path"] for e in data1["entries"]]
+        self.assertIn("./my-skills", paths1)
+        self.assertIn("~/.gemini/library/skills", paths1)
+
+        # Re-running scope replaces only managed entries with no duplicates
+        agy_scoper.apply_scope_plan(plan, approved=True)
+        data2 = json.loads(skills_json_path.read_text(encoding="utf-8"))
+        self.assertEqual([e["path"] for e in data2["entries"]].count("~/.gemini/library/skills"), 1)
+        self.assertIn("./my-skills", [e["path"] for e in data2["entries"]])
+
+        # Malformed JSON aborts without modification
+        bad_raw = '{"entries": [{"path": "./my-skills",}]}'
+        skills_json_path.write_text(bad_raw, encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            agy_scoper.apply_scope_plan(plan, approved=True)
+        self.assertEqual(skills_json_path.read_text(encoding="utf-8"), bad_raw)
+
+    def test_a3_malformed_config_json_raises_and_preserves_unrelated_keys(self) -> None:
+        # Unrelated keys survive
+        p_dir = self.paths.config_plugins_dir / "vendor-p"
+        p_dir.mkdir()
+        (p_dir / "plugin.json").write_text(json.dumps({"name": "vendor-p"}), encoding="utf-8")
+        self.paths.config_json_path.write_text(
+            json.dumps({"theme": "dark", "user_id": 42, "plugins": {"other": {"enabled": True}}}),
+            encoding="utf-8",
+        )
+        agy_scoper._disable_plugins_in_config_json(self.paths.config_json_path, ["vendor-p"])
+        updated = json.loads(self.paths.config_json_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated["theme"], "dark")
+        self.assertEqual(updated["user_id"], 42)
+        self.assertTrue(updated["plugins"]["other"]["enabled"])
+        self.assertFalse(updated["plugins"]["vendor-p"]["enabled"])
+
+        # Trailing comma JSON raises and stays byte-identical
+        bad_cfg = '{"theme": "dark",}'
+        self.paths.config_json_path.write_text(bad_cfg, encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            agy_scoper._disable_plugins_in_config_json(self.paths.config_json_path, ["vendor-p"])
+        self.assertEqual(self.paths.config_json_path.read_text(encoding="utf-8"), bad_cfg)
+
+        # Full execute_migration with bad config.json rolls back and leaves skills in place
+        s_dir = self.paths.config_skills_dir / "vendor-s"
+        s_dir.mkdir()
+        (s_dir / "SKILL.md").write_text("---\nname: vendor-s\ndescription: VendorS\n---\n", encoding="utf-8")
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-191000")
+        with self.assertRaises(RuntimeError):
+            agy_scoper.execute_migration(plan, approved=True)
+        self.assertTrue((self.paths.config_skills_dir / "vendor-s" / "SKILL.md").is_file())
+        self.assertEqual(self.paths.config_json_path.read_text(encoding="utf-8"), bad_cfg)
+
+    def test_a4_scope_drift_ignores_brief_and_readme_but_detects_manifest_and_lang(self) -> None:
+        s = self.paths.library_skills_dir / "py-cli"
+        s.mkdir()
+        (s / "SKILL.md").write_text("---\nname: py-cli\ndescription: Python CLI\n---\n", encoding="utf-8")
+
+        proj = self.root / "proj_a4"
+        proj.mkdir()
+        (proj / "README.md").write_text("Initial readme prose.\n", encoding="utf-8")
+        (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+        # Scoped with --brief -> audited without brief -> no drift
+        plan = agy_scoper.build_scope_plan(self.paths, proj, brief_text="temporary inline brief")
+        agy_scoper.apply_scope_plan(plan, approved=True)
+        state = json.loads((proj / ".agents" / "agy-scoper.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["schema_version"], 2)
+        self.assertFalse(agy_scoper.audit_budget(self.paths, project_dir=proj).scope_drift)
+
+        # Editing README prose -> no drift
+        (proj / "README.md").write_text("Completely different README prose.\n", encoding="utf-8")
+        self.assertFalse(agy_scoper.audit_budget(self.paths, project_dir=proj).scope_drift)
+
+        # Adding a new manifest -> drift
+        (proj / "package.json").write_text('{"name": "x"}', encoding="utf-8")
+        self.assertTrue(agy_scoper.audit_budget(self.paths, project_dir=proj).scope_drift)
+
+        # Re-scope, then add a new language extension -> drift
+        agy_scoper.apply_scope_plan(agy_scoper.build_scope_plan(self.paths, proj), approved=True)
+        self.assertFalse(agy_scoper.audit_budget(self.paths, project_dir=proj).scope_drift)
+        (proj / "main.go").write_text("package main\n", encoding="utf-8")
+        self.assertTrue(agy_scoper.audit_budget(self.paths, project_dir=proj).scope_drift)
+
+    def test_a5_weighted_fingerprint_outranks_prose_and_backward_compat(self) -> None:
+        for name, desc in (("alpha-tool", "Alpha integration"), ("beta-tool", "Beta integration")):
+            d = self.paths.library_skills_dir / name
+            d.mkdir()
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8")
+
+        proj = self.root / "proj_a5"
+        proj.mkdir()
+        (proj / "package.json").write_text(json.dumps({"dependencies": {"alpha": "1.0.0"}}), encoding="utf-8")
+        (proj / "README.md").write_text("beta beta beta beta", encoding="utf-8")
+
+        fp = agy_scoper.extract_project_fingerprint(proj)
+        self.assertGreater(fp.weighted_tokens["alpha"], fp.weighted_tokens["beta"])
+
+        catalog = agy_scoper.load_skill_catalog(self.paths.library_skills_dir)
+        m1 = agy_scoper.score_catalog_bm25(fp.weighted_tokens, catalog, min_score=0.1, min_keep=1)
+        m2 = agy_scoper.score_catalog_bm25(fp.weighted_tokens, catalog, min_score=0.1, min_keep=1)
+        self.assertEqual(m1[0].item.dir_name, "alpha-tool")
+        self.assertEqual(m1, m2)
+
+        # Old list-based API still works
+        legacy = agy_scoper.score_catalog_bm25(["alpha"], catalog, min_score=0.1, min_keep=1)
+        self.assertEqual(legacy[0].item.dir_name, "alpha-tool")
+
+    def test_a6_stemming_matches_workers_testing_and_preserves_short_exceptions(self) -> None:
+        w_skill = self.paths.library_skills_dir / "cf-workers"
+        w_skill.mkdir()
+        (w_skill / "SKILL.md").write_text("---\nname: cf-workers\ndescription: Cloudflare Workers\n---\n", encoding="utf-8")
+        t_skill = self.paths.library_skills_dir / "test-patterns"
+        t_skill.mkdir()
+        (t_skill / "SKILL.md").write_text("---\nname: test-patterns\ndescription: Testing patterns\n---\n", encoding="utf-8")
+
+        catalog = agy_scoper.load_skill_catalog(self.paths.library_skills_dir)
+        w_matches = agy_scoper.score_catalog_bm25(agy_scoper.tokenize("worker"), catalog, min_score=0.1, min_keep=1)
+        self.assertEqual(w_matches[0].item.dir_name, "cf-workers")
+
+        t_matches = agy_scoper.score_catalog_bm25(agy_scoper.tokenize("tests"), catalog, min_score=0.1, min_keep=1)
+        self.assertEqual(t_matches[0].item.dir_name, "test-patterns")
+
+        self.assertEqual(agy_scoper.tokenize("css aws ios"), ["css", "aws", "ios"])
+        once = agy_scoper.tokenize("workers testing stories deployed")
+        twice = agy_scoper.tokenize(" ".join(once))
+        self.assertEqual(once, twice)
 
 
 if __name__ == "__main__":
