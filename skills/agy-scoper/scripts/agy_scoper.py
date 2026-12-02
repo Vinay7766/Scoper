@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from datetime import datetime
 import json
 from pathlib import Path
+import re
 import shutil
-from typing import Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 UNIVERSAL_CORE_SKILLS = frozenset(
     {
@@ -315,4 +316,292 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         backup_dir=backup_dir,
         restored_skills=moved_skills,
         restored_plugins=moved_plugins,
+    )
+
+
+@dataclass(frozen=True)
+class DomainRule:
+    """Declarative detection and matching rules for a tech stack or domain."""
+
+    name: str
+    file_signals: Tuple[str, ...]
+    keyword_pattern: str
+    skill_prefixes: Tuple[str, ...]
+    skill_exact: Tuple[str, ...]
+    plugins: Tuple[str, ...]
+
+
+DOMAIN_RULES: Tuple[DomainRule, ...] = (
+    DomainRule(
+        name="flutter",
+        file_signals=("pubspec.yaml", "pubspec.lock", "lib/main.dart"),
+        keyword_pattern=r"\b(flutter|dart|widget|pubspec)\b",
+        skill_prefixes=("flutter-", "dart-"),
+        skill_exact=(),
+        plugins=("flutter",),
+    ),
+    DomainRule(
+        name="cloudflare",
+        file_signals=("wrangler.toml", "wrangler.jsonc", "wrangler.json"),
+        keyword_pattern=r"\b(cloudflare|wrangler|workers|durable objects|d1|r2|kv)\b",
+        skill_prefixes=("workers-", "cloudflare", "sandbox-"),
+        skill_exact=("wrangler", "cf-cli", "agents-sdk", "artifacts", "basin", "durable-objects", "flagship", "frameworks-on-cloudflare", "gateway-workers", "k2", "nextjs-on-cloudflare", "turnstile-spin"),
+        plugins=("cloudflare",),
+    ),
+    DomainRule(
+        name="firebase",
+        file_signals=("firebase.json", ".firebaserc", "firestore.rules"),
+        keyword_pattern=r"\b(firebase|firestore|crashlytics|remote config)\b",
+        skill_prefixes=("firebase-", "firestore-"),
+        skill_exact=("extension-to-functions-codebase",),
+        plugins=("firebase",),
+    ),
+    DomainRule(
+        name="web",
+        file_signals=("package.json", "tsconfig.json", "vite.config.ts", "vite.config.js", "next.config.js", "next.config.mjs", "next.config.ts", "index.html"),
+        keyword_pattern=r"\b(next\.?js|react|vue|svelte|tailwind|frontend|web app|html|css|wcag|a11y|browser)\b",
+        skill_prefixes=("frontend-", "browser-"),
+        skill_exact=("modern-web-guidance", "web-perf", "chrome-extensions"),
+        plugins=("chrome-devtools-plugin",),
+    ),
+    DomainRule(
+        name="python",
+        file_signals=("pyproject.toml", "requirements.txt", "setup.py", "Pipfile"),
+        keyword_pattern=r"\b(python|pydantic|fastapi|django|flask|pytest)\b",
+        skill_prefixes=(),
+        skill_exact=("json-to-pydantic",),
+        plugins=(),
+    ),
+    DomainRule(
+        name="android",
+        file_signals=("AndroidManifest.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "android"),
+        keyword_pattern=r"\b(android|kotlin|jetpack compose|gradle|adb|avd)\b",
+        skill_prefixes=("android-", "compose-"),
+        skill_exact=(),
+        plugins=("android-cli-plugin",),
+    ),
+    DomainRule(
+        name="figma",
+        file_signals=(),
+        keyword_pattern=r"\b(figma|figjam|design-to-code)\b",
+        skill_prefixes=("figma-",),
+        skill_exact=(),
+        plugins=("figma",),
+    ),
+    DomainRule(
+        name="canva",
+        file_signals=(),
+        keyword_pattern=r"\b(canva|brand kit)\b",
+        skill_prefixes=("canva-",),
+        skill_exact=(),
+        plugins=("canva",),
+    ),
+    DomainRule(
+        name="gemini",
+        file_signals=(),
+        keyword_pattern=r"\b(gemini api|gemini-api|google genai|multimodal)\b",
+        skill_prefixes=("gemini-",),
+        skill_exact=(),
+        plugins=("gemini-api",),
+    ),
+    DomainRule(
+        name="mcp",
+        file_signals=("mcp_config.json",),
+        keyword_pattern=r"\b(mcp server|model context protocol)\b",
+        skill_prefixes=("mcp-",),
+        skill_exact=(),
+        plugins=(),
+    ),
+    DomainRule(
+        name="security",
+        file_signals=(),
+        keyword_pattern=r"\b(oauth|jwt|authentication|owasp|security audit)\b",
+        skill_prefixes=("security-",),
+        skill_exact=(),
+        plugins=(),
+    ),
+    DomainRule(
+        name="performance",
+        file_signals=(),
+        keyword_pattern=r"\b(core web vitals|lighthouse|profiling|performance optimization)\b",
+        skill_prefixes=("performance-",),
+        skill_exact=("web-perf",),
+        plugins=(),
+    ),
+)
+
+BRIEF_FILES = ("PRD.md", "README.md", "ARCHITECTURE.md")
+
+
+def _read_brief_sources(project_dir: Path, extra_brief: str = "") -> str:
+    chunks: List[str] = [extra_brief] if extra_brief else []
+    for filename in BRIEF_FILES:
+        candidate = project_dir / filename
+        if candidate.is_file():
+            chunks.append(candidate.read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(chunks)
+
+
+def detect_project_domains(project_dir: Path, brief_text: str = "") -> Dict[str, List[str]]:
+    """Detect tech stacks/domains from project files and brief/spec text.
+
+    Returns a mapping of domain name -> list of matched signal descriptions.
+    """
+    combined_brief = _read_brief_sources(project_dir, brief_text)
+    detected: Dict[str, List[str]] = {}
+
+    for rule in DOMAIN_RULES:
+        reasons: List[str] = []
+        for signal in rule.file_signals:
+            if (project_dir / signal).exists():
+                reasons.append(f"file:{signal}")
+        if rule.keyword_pattern and combined_brief:
+            match = re.search(rule.keyword_pattern, combined_brief, flags=re.IGNORECASE)
+            if match:
+                reasons.append(f"brief:{match.group(0)}")
+        if reasons:
+            detected[rule.name] = reasons
+
+    return detected
+
+
+def _matches_domain(item_name: str, rule: DomainRule, is_plugin: bool) -> bool:
+    if is_plugin:
+        return item_name in rule.plugins
+    return item_name in rule.skill_exact or any(item_name.startswith(prefix) for prefix in rule.skill_prefixes)
+
+
+@dataclass(frozen=True)
+class ScopePlan:
+    """Recommended `.agents/` manifests for a project."""
+
+    project_dir: Path
+    detected_domains: Dict[str, List[str]]
+    recommended_skills: List[str]
+    recommended_plugins: List[str]
+    already_global_skills: List[str]
+    already_global_plugins: List[str]
+    library_total_skills: int
+    library_total_plugins: int
+
+
+@dataclass(frozen=True)
+class ScopeApplyResult:
+    """Outcome of applying (or declining) a ScopePlan."""
+
+    written: bool
+    skills_json_path: Optional[Path]
+    plugins_json_path: Optional[Path]
+
+
+def build_scope_plan(paths: ScoperPaths, project_dir: Path, brief_text: str = "") -> ScopePlan:
+    """Analyze a project and compute minimal `.agents/` skill & plugin recommendations."""
+    detected = detect_project_domains(project_dir, brief_text=brief_text)
+    active_rules = [r for r in DOMAIN_RULES if r.name in detected]
+
+    lib_skills = [p.name for p in discover_skills(paths.library_skills_dir)]
+    lib_plugins = [p.name for p in discover_plugins(paths.library_plugins_dir)]
+    global_skills = {p.name for p in discover_skills(paths.config_skills_dir)}
+    global_plugins = {p.name for p in discover_plugins(paths.config_plugins_dir)}
+
+    rec_skills = sorted(
+        name
+        for name in lib_skills
+        if any(_matches_domain(name, rule, is_plugin=False) for rule in active_rules)
+    )
+    rec_plugins = sorted(
+        name
+        for name in lib_plugins
+        if any(_matches_domain(name, rule, is_plugin=True) for rule in active_rules)
+    )
+    already_skills = sorted(
+        name
+        for name in global_skills
+        if name not in UNIVERSAL_CORE_SKILLS
+        and any(_matches_domain(name, rule, is_plugin=False) for rule in active_rules)
+    )
+    already_plugins = sorted(
+        name
+        for name in global_plugins
+        if name not in UNIVERSAL_CORE_PLUGINS
+        and any(_matches_domain(name, rule, is_plugin=True) for rule in active_rules)
+    )
+
+    return ScopePlan(
+        project_dir=project_dir,
+        detected_domains=detected,
+        recommended_skills=rec_skills,
+        recommended_plugins=rec_plugins,
+        already_global_skills=already_skills,
+        already_global_plugins=already_plugins,
+        library_total_skills=len(lib_skills),
+        library_total_plugins=len(lib_plugins),
+    )
+
+
+def format_scope_preview(plan: ScopePlan) -> str:
+    """Render a human-readable preview of detected domains and `.agents/` manifests."""
+    lines = [
+        f"=== agy-scoper Project Scope Preview: {plan.project_dir} ===",
+        "Detected domains:",
+    ]
+    if not plan.detected_domains:
+        lines.append("  (none detected — only Universal Core skills will be active)")
+    else:
+        for domain, reasons in plan.detected_domains.items():
+            lines.append(f"  - {domain}: {', '.join(reasons)}")
+
+    lines.append("")
+    lines.append(
+        f"Library skills to enable ({len(plan.recommended_skills)} of {plan.library_total_skills}):"
+    )
+    lines.extend(f"  + {s}" for s in plan.recommended_skills)
+    lines.append("")
+    lines.append(
+        f"Library plugins to enable ({len(plan.recommended_plugins)} of {plan.library_total_plugins}):"
+    )
+    lines.extend(f"  + {p}" for p in plan.recommended_plugins)
+    if plan.already_global_skills or plan.already_global_plugins:
+        lines.append("")
+        lines.append("Already active globally (consider running `migrate` to save budget):")
+        lines.extend(f"  * skill: {s}" for s in plan.already_global_skills)
+        lines.extend(f"  * plugin: {p}" for p in plan.already_global_plugins)
+    return "\n".join(lines)
+
+
+def _render_manifest(library_subpath: str, items: Sequence[str]) -> str:
+    entries = []
+    if items:
+        entries.append(
+            {
+                "path": library_subpath,
+                "include_only": list(items),
+            }
+        )
+    return json.dumps({"entries": entries}, indent=2) + "\n"
+
+
+def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResult:
+    """Write `.agents/skills.json` and `.agents/plugins.json` if approved."""
+    if not approved:
+        return ScopeApplyResult(written=False, skills_json_path=None, plugins_json_path=None)
+
+    agents_dir = plan.project_dir / ".agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+
+    skills_path = agents_dir / "skills.json"
+    plugins_path = agents_dir / "plugins.json"
+
+    skills_path.write_text(
+        _render_manifest("~/.gemini/library/skills", plan.recommended_skills),
+        encoding="utf-8",
+    )
+    plugins_path.write_text(
+        _render_manifest("~/.gemini/library/plugins", plan.recommended_plugins),
+        encoding="utf-8",
+    )
+    return ScopeApplyResult(
+        written=True,
+        skills_json_path=skills_path,
+        plugins_json_path=plugins_path,
     )

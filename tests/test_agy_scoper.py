@@ -175,5 +175,91 @@ class TestMigratorAndUndo(unittest.TestCase):
         self.assertFalse((self.paths.library_plugins_dir / "cloudflare").exists())
 
 
+class TestProjectScoper(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+        # Populate library with representative skills and plugins across 8+ stacks
+        for skill in [
+            "flutter-add-widget-test",
+            "dart-run-static-analysis",
+            "workers-development",
+            "wrangler",
+            "firebase-auth-basics",
+            "frontend-ui-engineering",
+            "json-to-pydantic",
+            "android-cli",
+            "figma-design-to-code",
+            "canva-edit-design",
+            "gemini-api-cli",
+        ]:
+            d = self.paths.library_skills_dir / skill
+            d.mkdir(parents=True)
+            (d / "SKILL.md").write_text(f"# {skill}\n", encoding="utf-8")
+
+        for plugin in ["flutter", "cloudflare", "firebase", "figma", "canva", "android-cli-plugin", "gemini-api"]:
+            d = self.paths.library_plugins_dir / plugin
+            d.mkdir(parents=True)
+            (d / "plugin.json").write_text(f'{{"name": "{plugin}"}}', encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_detect_domains_across_eight_stacks_from_files_and_briefs(self) -> None:
+        cases = [
+            ("flutter_proj", {"pubspec.yaml": "name: app\n"}, "", "flutter"),
+            ("cf_proj", {"wrangler.toml": "name = 'worker'\n"}, "", "cloudflare"),
+            ("fb_proj", {"firebase.json": "{}\n"}, "", "firebase"),
+            ("web_proj", {"package.json": '{"dependencies":{"next":"15.0.0"}}\n'}, "", "web"),
+            ("py_proj", {"pyproject.toml": "[project]\nname='api'\n"}, "", "python"),
+            ("android_proj", {"build.gradle.kts": "plugins {}\n"}, "", "android"),
+            ("design_proj", {"PRD.md": "Use Figma mockups and Canva assets.\n"}, "", "figma"),
+            ("ai_proj", {"PRD.md": "Integrate Gemini API for multimodal chat.\n"}, "", "gemini"),
+        ]
+        for folder, files, brief, expected_domain in cases:
+            proj = self.root / folder
+            proj.mkdir()
+            for fname, content in files.items():
+                (proj / fname).write_text(content, encoding="utf-8")
+            detected = agy_scoper.detect_project_domains(proj, brief_text=brief)
+            self.assertIn(expected_domain, detected, f"Expected {expected_domain} for {folder}, got {detected}")
+
+    def test_scope_preview_and_manifest_generation(self) -> None:
+        proj = self.root / "my_cf_app"
+        proj.mkdir()
+        (proj / "wrangler.jsonc").write_text('{"name": "edge-api"}', encoding="utf-8")
+        (proj / "PRD.md").write_text("Build a Cloudflare Worker with Gemini API and Figma UI.", encoding="utf-8")
+
+        plan = agy_scoper.build_scope_plan(self.paths, proj)
+        self.assertIn("workers-development", plan.recommended_skills)
+        self.assertIn("wrangler", plan.recommended_skills)
+        self.assertIn("gemini-api-cli", plan.recommended_skills)
+        self.assertIn("figma-design-to-code", plan.recommended_skills)
+        self.assertIn("cloudflare", plan.recommended_plugins)
+        self.assertIn("gemini-api", plan.recommended_plugins)
+        self.assertIn("figma", plan.recommended_plugins)
+
+        # Declining approval writes nothing
+        declined = agy_scoper.apply_scope_plan(plan, approved=False)
+        self.assertFalse(declined.written)
+        self.assertFalse((proj / ".agents" / "skills.json").exists())
+
+        # Approving writes valid .agents/skills.json and .agents/plugins.json
+        applied = agy_scoper.apply_scope_plan(plan, approved=True)
+        self.assertTrue(applied.written)
+        skills_json = agy_scoper.json.loads((proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+        plugins_json = agy_scoper.json.loads((proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
+        self.assertEqual(skills_json["entries"][0]["path"], "~/.gemini/library/skills")
+        self.assertIn("workers-development", skills_json["entries"][0]["include_only"])
+        self.assertEqual(plugins_json["entries"][0]["path"], "~/.gemini/library/plugins")
+        self.assertIn("cloudflare", plugins_json["entries"][0]["include_only"])
+
+
 if __name__ == "__main__":
     unittest.main()
