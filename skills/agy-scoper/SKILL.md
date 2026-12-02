@@ -65,3 +65,7 @@ python scripts/agy-scoper.py undo
    ```bash
    python scripts/agy-scoper.py scope --project /path/to/project --yes
    ```
+5. **Continue in the same conversation**:
+   - Antigravity only reloads `.agents/skills.json` at the start of a new conversation.
+   - For the **remainder of the current conversation**, read the newly scoped `SKILL.md` files directly via `read_file` (from `~/.gemini/library/skills/<name>/SKILL.md` or `~/.gemini/config/plugins/<plugin>/skills/<name>/SKILL.md`) whenever those skills apply—so the user does not need to restart or open a new chat.
+   - Inform the user that any future conversation in this project will load these scoped skills automatically.
