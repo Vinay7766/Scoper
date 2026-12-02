@@ -23,20 +23,20 @@ Run the standalone zero-dependency Python CLI bundled with this skill:
 python skills/agy-scoper/scripts/agy_scoper.py <command> [options]
 ```
 
-(If installed as a global plugin, resolve `scripts/agy_scoper.py` relative to this `SKILL.md`.)
+(If installed as a global plugin, resolve `skills/agy-scoper/scripts/agy_scoper.py` relative to the plugin root.)
 
 ## Workflows
 
 ### 1. Audit Budget (`status` / `audit`)
 Run before migrating or when checking budget health:
 ```bash
-python scripts/agy_scoper.py status --project /path/to/project
+python skills/agy-scoper/scripts/agy_scoper.py status --project /path/to/project
 ```
 
 ### 2. Safe Global-to-Library Migration (`migrate`)
 1. Always run a `--dry-run` preview first:
    ```bash
-   python scripts/agy-scoper.py migrate --dry-run
+   python skills/agy-scoper/scripts/agy_scoper.py migrate --dry-run
    ```
 2. Present the **Consent Preview** to the user:
    - Universal Core items staying global
@@ -49,13 +49,13 @@ python scripts/agy_scoper.py status --project /path/to/project
 ### 3. 1-Click Undo (`undo`)
 To restore `~/.gemini/config/` and `~/.gemini/scoper.json` byte-for-byte from the latest backup:
 ```bash
-python scripts/agy-scoper.py undo
+python skills/agy-scoper/scripts/agy_scoper.py undo
 ```
 
 ### 4. Project Context Scoper (`scope`)
 1. Run a JSON preview to inspect dynamic project fingerprint sources and BM25-ranked library matches:
    ```bash
-   python scripts/agy-scoper.py scope --project /path/to/project --dry-run --json
+   python skills/agy-scoper/scripts/agy_scoper.py scope --project /path/to/project --dry-run --json
    ```
 2. Perform a **semantic review** of the BM25 results in chat:
    - Check `matched_terms` and `score` for each skill/plugin.
@@ -63,7 +63,7 @@ python scripts/agy-scoper.py undo
 3. Present the recommended `.agents/skills.json` and `.agents/plugins.json` to the user.
 4. **Only after user approval**, write the manifests:
    ```bash
-   python scripts/agy-scoper.py scope --project /path/to/project --yes
+   python skills/agy-scoper/scripts/agy_scoper.py scope --project /path/to/project --yes
    ```
 5. **Continue in the same conversation**:
    - Antigravity only reloads `.agents/skills.json` at the start of a new conversation.

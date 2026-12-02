@@ -34,17 +34,17 @@ PLUGIN_MARKERS = (
 
 STOPWORDS = frozenset(
     {
-        "a", "about", "all", "an", "and", "any", "app", "apps", "are", "as",
-        "at", "available", "be", "build", "but", "by", "can", "code", "create",
-        "data", "default", "do", "does", "each", "even", "every", "file",
-        "files", "for", "from", "get", "has", "have", "help", "how", "if", "in",
+        "a", "about", "all", "an", "and", "any", "are", "as", "at",
+        "available", "be", "build", "but", "by", "can", "code", "create",
+        "default", "do", "does", "each", "even", "every", "file", "files",
+        "for", "from", "get", "has", "have", "help", "how", "if", "in",
         "into", "is", "it", "its", "json", "make", "more", "need", "needs",
         "new", "no", "not", "of", "on", "one", "only", "or", "other", "out",
         "project", "projects", "run", "set", "setup", "should", "so", "some",
         "such", "than", "that", "the", "then", "there", "these", "they", "this",
-        "to", "tool", "tools", "update", "use", "used", "using", "user",
-        "users", "vs", "was", "were", "what", "when", "which", "will", "with",
-        "without", "work", "would", "write", "you", "your",
+        "to", "update", "use", "used", "using", "user", "users", "vs", "was",
+        "were", "what", "when", "which", "will", "with", "without", "work",
+        "would", "write", "you", "your",
     }
 )
 
@@ -119,6 +119,7 @@ class CatalogItem:
     path: Path
     description: str
     searchable_text: str
+    full_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -216,6 +217,7 @@ def parse_skill_metadata(skill_dir: Path) -> CatalogItem:
         ]
         description = _one_line_summary(body_lines[0]) if body_lines else ""
     searchable = f"{skill_dir.name} {name} {description}".strip()
+    full_text = f"{name} {description}".strip()
     return CatalogItem(
         kind="skill",
         dir_name=skill_dir.name,
@@ -223,6 +225,7 @@ def parse_skill_metadata(skill_dir: Path) -> CatalogItem:
         path=skill_dir,
         description=description,
         searchable_text=searchable,
+        full_text=full_text,
     )
 
 
@@ -231,22 +234,27 @@ def parse_plugin_metadata(plugin_dir: Path) -> CatalogItem:
     manifest_path = _find_plugin_manifest(plugin_dir)
     name = plugin_dir.name
     description = ""
+    raw_description = ""
     if manifest_path is not None:
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8", errors="ignore"))
             name = str(data.get("name") or plugin_dir.name)
-            description = _one_line_summary(str(data.get("description") or ""))
+            raw_description = str(data.get("description") or "")
+            description = _one_line_summary(raw_description)
         except json.JSONDecodeError:
             pass
 
     bundled_parts: List[str] = []
+    full_bundled_parts: List[str] = []
     bundled_skills_dir = plugin_dir / "skills"
     if bundled_skills_dir.is_dir():
         for skill_item in load_skill_catalog(bundled_skills_dir):
             short_desc = _one_line_summary(skill_item.description)
             bundled_parts.append(f"{skill_item.name} {short_desc}".strip())
+            full_bundled_parts.append(f"{skill_item.name} {skill_item.description}".strip())
 
     searchable = " ".join(part for part in (plugin_dir.name, name, description, *bundled_parts) if part).strip()
+    full_text = " ".join(part for part in (name, raw_description, *full_bundled_parts) if part).strip()
     return CatalogItem(
         kind="plugin",
         dir_name=plugin_dir.name,
@@ -254,6 +262,7 @@ def parse_plugin_metadata(plugin_dir: Path) -> CatalogItem:
         path=plugin_dir,
         description=description,
         searchable_text=searchable,
+        full_text=full_text,
     )
 
 
@@ -267,15 +276,24 @@ def load_plugin_catalog(plugins_dir: Path) -> List[CatalogItem]:
     return [parse_plugin_metadata(p) for p in discover_plugins(plugins_dir)]
 
 
-def load_scoper_config(paths: ScoperPaths) -> Optional[Dict[str, List[str]]]:
+def load_scoper_config(paths: ScoperPaths) -> Optional[Dict[str, object]]:
     """Load `~/.gemini/scoper.json` if present."""
     if not paths.scoper_config_path.is_file():
         return None
     data = json.loads(paths.scoper_config_path.read_text(encoding="utf-8"))
-    return {
+    cfg: Dict[str, object] = {
         "core_skills": list(data.get("core_skills", [])),
         "core_plugins": list(data.get("core_plugins", [])),
     }
+    if isinstance(data.get("extra_extension_tokens"), dict):
+        cfg["extra_extension_tokens"] = {
+            str(k).lower(): str(v) for k, v in data["extra_extension_tokens"].items()
+        }
+    if isinstance(data.get("extra_core_terms"), list):
+        cfg["extra_core_terms"] = [str(t) for t in data["extra_core_terms"]]
+    if isinstance(data.get("budget_chars"), int):
+        cfg["budget_chars"] = data["budget_chars"]
+    return cfg
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -321,25 +339,39 @@ def save_scoper_config(
     paths: ScoperPaths,
     core_skills: Sequence[str],
     core_plugins: Sequence[str],
+    extra_extension_tokens: Optional[Mapping[str, str]] = None,
+    extra_core_terms: Optional[Sequence[str]] = None,
+    budget_chars: Optional[int] = None,
 ) -> Path:
     """Persist user Core vs. Library preferences to `~/.gemini/scoper.json`."""
-    payload = {
+    existing = load_scoper_config(paths) or {}
+    payload: Dict[str, object] = {
         "core_skills": sorted(set(core_skills)),
         "core_plugins": sorted(set(core_plugins)),
     }
+    ext_map = extra_extension_tokens if extra_extension_tokens is not None else existing.get("extra_extension_tokens")
+    if ext_map:
+        payload["extra_extension_tokens"] = dict(ext_map)
+    core_terms = extra_core_terms if extra_core_terms is not None else existing.get("extra_core_terms")
+    if core_terms:
+        payload["extra_core_terms"] = list(core_terms)
+    b_chars = budget_chars if budget_chars is not None else existing.get("budget_chars")
+    if b_chars is not None:
+        payload["budget_chars"] = int(b_chars)
     _atomic_write_text(paths.scoper_config_path, json.dumps(payload, indent=2) + "\n")
     return paths.scoper_config_path
 
 
-def _is_suggested_core(item: CatalogItem) -> bool:
+def _is_suggested_core(item: CatalogItem, extra_core_terms: Sequence[str] = ()) -> bool:
     if item.dir_name == "agy-scoper" or item.name == "agy-scoper":
         return True
     if item.kind == "plugin":
         return False
     lowered = item.searchable_text.lower()
-    stemmed_signals = {_stem(t) for t in WORKFLOW_SIGNAL_TERMS if "-" not in t}
+    all_terms = set(WORKFLOW_SIGNAL_TERMS) | {t.lower() for t in extra_core_terms}
+    stemmed_signals = {_stem(t) for t in all_terms if "-" not in t}
     matched: Set[str] = set(tokenize(item.searchable_text)) & stemmed_signals
-    for hyphenated in (t for t in WORKFLOW_SIGNAL_TERMS if "-" in t):
+    for hyphenated in (t for t in all_terms if "-" in t):
         if re.search(rf"\b{re.escape(hyphenated)}\b", lowered):
             matched.add(hyphenated)
     return len(matched) >= 2
@@ -351,18 +383,22 @@ def classify_items(
     move_skills: Sequence[str] = (),
     keep_plugins: Sequence[str] = (),
     move_plugins: Sequence[str] = (),
+    extra_core_terms: Sequence[str] = (),
 ) -> ClassificationResult:
     """Classify global skills & plugins using `scoper.json` or live metadata suggestions."""
     skills = load_skill_catalog(paths.config_skills_dir)
     plugins = load_plugin_catalog(paths.config_plugins_dir)
     user_cfg = load_scoper_config(paths)
+    merged_extra = list(extra_core_terms)
+    if user_cfg and isinstance(user_cfg.get("extra_core_terms"), list):
+        merged_extra.extend(user_cfg["extra_core_terms"])  # type: ignore[arg-type]
 
     if user_cfg is not None:
-        core_skill_set = set(user_cfg["core_skills"])
-        core_plugin_set = set(user_cfg["core_plugins"])
+        core_skill_set = set(user_cfg["core_skills"])  # type: ignore[arg-type]
+        core_plugin_set = set(user_cfg["core_plugins"])  # type: ignore[arg-type]
     else:
-        core_skill_set = {item.dir_name for item in skills if _is_suggested_core(item)}
-        core_plugin_set = {item.dir_name for item in plugins if _is_suggested_core(item)}
+        core_skill_set = {item.dir_name for item in skills if _is_suggested_core(item, merged_extra)}
+        core_plugin_set = {item.dir_name for item in plugins if _is_suggested_core(item, merged_extra)}
 
     core_skill_set.update(keep_skills)
     core_skill_set.difference_update(move_skills)
@@ -412,6 +448,7 @@ class UndoResult:
     restored_skills: List[str]
     restored_plugins: List[str]
     verified_checksums: bool = False
+    warnings: List[str] = field(default_factory=list)
 
 
 def build_migration_plan(
@@ -488,12 +525,23 @@ def _copy_if_exists(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def _move_items(items: Iterable[CatalogItem], target_root: Path) -> List[str]:
+def _move_items(
+    items: Iterable[CatalogItem],
+    target_root: Path,
+    preexisting_backup_dir: Optional[Path] = None,
+) -> Tuple[List[str], List[str]]:
     moved: List[str] = []
+    preexisting: List[str] = []
     target_root.mkdir(parents=True, exist_ok=True)
     for item in items:
         dest = target_root / item.dir_name
         if dest.exists():
+            if preexisting_backup_dir is not None:
+                pre_dst = preexisting_backup_dir / item.dir_name
+                if pre_dst.exists():
+                    _rmtree_force(pre_dst)
+                shutil.copytree(dest, pre_dst)
+                preexisting.append(item.dir_name)
             _rmtree_force(dest)
         try:
             os.rename(item.path, dest)
@@ -501,7 +549,7 @@ def _move_items(items: Iterable[CatalogItem], target_root: Path) -> List[str]:
             shutil.copytree(item.path, dest)
             _rmtree_force(item.path)
         moved.append(item.dir_name)
-    return moved
+    return moved, preexisting
 
 
 def _disable_plugins_in_config_json(config_json_path: Path, plugin_names: Iterable[str]) -> List[str]:
@@ -535,7 +583,7 @@ def _disable_plugins_in_config_json(config_json_path: Path, plugin_names: Iterab
 
 
 def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationResult:
-    """Back up global config, save `scoper.json`, move skills, and disable non-core plugins.
+    """Back up moved skills, config.json, and scoper.json; move skills; disable non-core plugins.
 
     Automatically rolls back to the backup if any step fails so no partial state remains.
     """
@@ -544,33 +592,44 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
 
     paths = plan.paths
     backup_config = plan.backup_dir / "config"
+    backup_skills_dir = backup_config / "skills"
     backup_config.mkdir(parents=True, exist_ok=True)
 
-    _copy_if_exists(paths.config_skills_dir, backup_config / "skills")
-    _copy_if_exists(paths.config_plugins_dir, backup_config / "plugins")
+    # B3: Back up only skills being moved, config.json, and scoper.json (not config/plugins/)
+    for skill in plan.classification.library_skills:
+        _copy_if_exists(skill.path, backup_skills_dir / skill.dir_name)
     _copy_if_exists(paths.config_json_path, backup_config / "config.json")
     scoper_existed = paths.scoper_config_path.is_file()
     _copy_if_exists(paths.scoper_config_path, plan.backup_dir / "scoper.json")
 
-    # Write pre-flight manifest with SHA-256 checksums so auto-rollback/undo can verify integrity
     checksums = _hash_tree(backup_config)
-    manifest = {
+    manifest: Dict[str, object] = {
+        "schema_version": 2,
         "timestamp": plan.timestamp,
         "status": "in_progress",
         "moved_skills": [s.dir_name for s in plan.classification.library_skills],
         "moved_plugins": [],
         "disabled_plugins": [p.dir_name for p in plan.classification.library_plugins],
+        "preexisting_library": [],
         "scoper_existed": scoper_existed,
         "checksums": checksums,
     }
     _atomic_write_text(plan.backup_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
     try:
-        moved_skills = _move_items(plan.classification.library_skills, paths.library_skills_dir)
-        disabled_plugins = _disable_plugins_in_config_json(
-            paths.config_json_path,
-            (p.dir_name for p in plan.classification.library_plugins),
+        preexisting_dir = plan.backup_dir / "library_preexisting" / "skills"
+        moved_skills, preexisting_skills = _move_items(
+            plan.classification.library_skills,
+            paths.library_skills_dir,
+            preexisting_backup_dir=preexisting_dir,
         )
+        # C1: Disable both directory name and manifest name (if different) in config.json
+        plugin_keys: List[str] = []
+        for p in plan.classification.library_plugins:
+            plugin_keys.append(p.dir_name)
+            if p.name and p.name != p.dir_name:
+                plugin_keys.append(p.name)
+        disabled_plugins = _disable_plugins_in_config_json(paths.config_json_path, plugin_keys)
 
         save_scoper_config(
             paths,
@@ -580,6 +639,7 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
 
         manifest["status"] = "completed"
         manifest["moved_skills"] = moved_skills
+        manifest["preexisting_library"] = preexisting_skills
         _atomic_write_text(plan.backup_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
         return MigrationResult(
@@ -589,7 +649,12 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
             backup_dir=plan.backup_dir,
         )
     except Exception as exc:
-        execute_undo(paths, backup_name=plan.backup_dir.name)
+        try:
+            execute_undo(paths, backup_name=plan.backup_dir.name)
+        except Exception as undo_exc:
+            raise RuntimeError(
+                f"Migration failed ({exc}); automatic rollback also failed ({undo_exc})."
+            ) from exc
         raise RuntimeError(
             f"Migration failed safely and was automatically rolled back — nothing was changed. "
             f"Reason: {exc}"
@@ -610,46 +675,71 @@ def _find_backup_dir(backups_dir: Path, backup_name: Optional[str] = None) -> Op
     return candidates[0] if candidates else None
 
 
-def _restore_dir_from_backup(backup_subdir: Path, target_dir: Path) -> None:
+def _restore_dir_from_backup(backup_subdir: Path, target_dir: Path, warnings: List[str]) -> List[str]:
+    """Restore entries from `backup_subdir` into `target_dir`, warning on conflicting live entries."""
+    restored_rel_files: List[str] = []
     if not backup_subdir.is_dir():
-        return
+        return restored_rel_files
     target_dir.mkdir(parents=True, exist_ok=True)
     for entry in backup_subdir.iterdir():
         dst = target_dir / entry.name
         if entry.is_dir():
             if not dst.exists():
                 shutil.copytree(entry, dst)
+                for f in entry.rglob("*"):
+                    if f.is_file():
+                        restored_rel_files.append(f.relative_to(backup_subdir.parent).as_posix())
+            else:
+                if _hash_tree(entry) != _hash_tree(dst):
+                    warnings.append(f"Skipped restoring {dst.name}: live directory exists and differs from backup.")
         elif entry.is_file():
-            shutil.copy2(entry, dst)
+            if not dst.exists():
+                shutil.copy2(entry, dst)
+                restored_rel_files.append(entry.relative_to(backup_subdir.parent).as_posix())
+            elif _sha256_file(entry) != _sha256_file(dst):
+                warnings.append(f"Skipped restoring {dst.name}: live file exists and differs from backup.")
+    return restored_rel_files
 
 
 def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoResult:
-    """Restore global config and `scoper.json` byte-for-byte from backup."""
+    """Verify backup integrity first, then restore config, scoper.json, and preexisting library items."""
     backup_dir = _find_backup_dir(paths.backups_dir, backup_name)
     if backup_dir is None:
         return UndoResult(restored=False, backup_dir=None, restored_skills=[], restored_plugins=[])
 
     backup_config = backup_dir / "config"
-    _restore_dir_from_backup(backup_config / "skills", paths.config_skills_dir)
-    _restore_dir_from_backup(backup_config / "plugins", paths.config_plugins_dir)
-
-    backup_cfg_json = backup_config / "config.json"
-    if backup_cfg_json.is_file():
-        shutil.copy2(backup_cfg_json, paths.config_json_path)
-
     manifest_path = backup_dir / "manifest.json"
     moved_skills: List[str] = []
     moved_plugins: List[str] = []
+    preexisting_library: List[str] = []
     scoper_existed = False
     checksums: Dict[str, str] = {}
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         moved_skills = list(manifest.get("moved_skills", []))
         moved_plugins = list(manifest.get("moved_plugins", []))
+        preexisting_library = list(manifest.get("preexisting_library", []))
         scoper_existed = bool(manifest.get("scoper_existed", False))
         raw_checksums = manifest.get("checksums")
         if isinstance(raw_checksums, dict):
             checksums = {str(k): str(v) for k, v in raw_checksums.items()}
+
+    # B2: Verify backup copy integrity BEFORE touching any live file
+    if checksums:
+        for rel_posix, expected_hash in checksums.items():
+            backup_file = backup_config / Path(rel_posix)
+            if not backup_file.is_file() or _sha256_file(backup_file) != expected_hash:
+                raise RuntimeError(f"Backup integrity check failed for {rel_posix}; live config untouched.")
+
+    warnings: List[str] = []
+    restored_rel_files: List[str] = []
+    restored_rel_files.extend(_restore_dir_from_backup(backup_config / "skills", paths.config_skills_dir, warnings))
+    restored_rel_files.extend(_restore_dir_from_backup(backup_config / "plugins", paths.config_plugins_dir, warnings))
+
+    backup_cfg_json = backup_config / "config.json"
+    if backup_cfg_json.is_file():
+        shutil.copy2(backup_cfg_json, paths.config_json_path)
+        restored_rel_files.append("config.json")
 
     backup_scoper_json = backup_dir / "scoper.json"
     if scoper_existed and backup_scoper_json.is_file():
@@ -666,12 +756,25 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         if target.exists():
             _rmtree_force(target)
 
+    # B1: Restore any pre-existing library skills that were overwritten during migration
+    pre_skills_dir = backup_dir / "library_preexisting" / "skills"
+    for name in preexisting_library:
+        src = pre_skills_dir / name
+        if src.is_dir():
+            dst = paths.library_skills_dir / name
+            if dst.exists():
+                _rmtree_force(dst)
+            shutil.copytree(src, dst)
+
+    # B2: Verify checksums of ONLY the files that undo actually restored
     verified = False
     if checksums:
-        for rel_posix, expected_hash in checksums.items():
-            restored_file = paths.config_dir / Path(rel_posix)
-            if not restored_file.is_file() or _sha256_file(restored_file) != expected_hash:
-                raise RuntimeError(f"Backup checksum verification failed for {rel_posix}")
+        for rel_posix in restored_rel_files:
+            expected_hash = checksums.get(rel_posix)
+            if expected_hash:
+                restored_file = paths.config_dir / Path(rel_posix)
+                if not restored_file.is_file() or _sha256_file(restored_file) != expected_hash:
+                    raise RuntimeError(f"Restored file checksum mismatch for {rel_posix}")
         verified = True
 
     return UndoResult(
@@ -680,6 +783,7 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         restored_skills=moved_skills,
         restored_plugins=moved_plugins,
         verified_checksums=verified,
+        warnings=warnings,
     )
 
 
@@ -769,51 +873,86 @@ IGNORED_PROJECT_DIRS = frozenset(
 )
 
 EXTENSION_LANGUAGE_TOKENS = {
+    ".c": "c",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cs": "csharp",
+    ".css": "css",
     ".dart": "dart",
     ".go": "go",
+    ".h": "cpp",
+    ".html": "html",
     ".java": "java",
     ".js": "javascript",
     ".jsx": "javascript",
     ".kt": "kotlin",
     ".kts": "kotlin",
+    ".php": "php",
     ".py": "python",
+    ".rb": "ruby",
     ".rs": "rust",
+    ".scss": "css",
+    ".sh": "shell",
+    ".sql": "sql",
+    ".svelte": "svelte",
     ".swift": "swift",
     ".ts": "typescript",
     ".tsx": "typescript",
+    ".vue": "vue",
 }
 
 
-def _scan_codebase_structure(project_dir: Path, max_depth: int = 3) -> Tuple[List[str], List[str]]:
+def _scan_codebase_structure(
+    project_dir: Path,
+    max_depth: int = 3,
+    extra_extension_tokens: Optional[Mapping[str, str]] = None,
+    max_files: int = 5000,
+) -> Tuple[List[str], List[str], bool]:
     """Collect top-level directory tokens and detected language tokens from file extensions."""
     dir_tokens: List[str] = []
     lang_set: Set[str] = set()
+    truncated = False
 
     if not project_dir.is_dir():
-        return dir_tokens, []
+        return dir_tokens, [], truncated
+
+    ext_map = dict(EXTENSION_LANGUAGE_TOKENS)
+    if extra_extension_tokens:
+        for ext, tok in extra_extension_tokens.items():
+            norm_ext = ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+            ext_map[norm_ext] = tok
 
     for entry in sorted(project_dir.iterdir(), key=lambda p: p.name.lower()):
         if entry.is_dir() and entry.name not in IGNORED_PROJECT_DIRS and not entry.name.startswith("."):
             dir_tokens.extend(tokenize(entry.name))
 
+    files_seen = 0
+
     def _walk(current: Path, depth: int) -> None:
-        if depth > max_depth:
+        nonlocal files_seen, truncated
+        if depth > max_depth or truncated:
             return
         try:
             entries = list(current.iterdir())
         except OSError:
             return
         for entry in entries:
+            if truncated:
+                return
             if entry.is_dir():
                 if entry.name not in IGNORED_PROJECT_DIRS and not entry.name.startswith("."):
                     _walk(entry, depth + 1)
             elif entry.is_file():
-                lang = EXTENSION_LANGUAGE_TOKENS.get(entry.suffix.lower())
+                files_seen += 1
+                if files_seen > max_files:
+                    truncated = True
+                    return
+                lang = ext_map.get(entry.suffix.lower())
                 if lang:
                     lang_set.add(lang)
 
     _walk(project_dir, 0)
-    return dir_tokens, sorted(lang_set)
+    return dir_tokens, sorted(lang_set), truncated
 
 
 def _merge_weights(target: Dict[str, float], terms: Iterable[str], weight: float) -> None:
@@ -822,7 +961,11 @@ def _merge_weights(target: Dict[str, float], terms: Iterable[str], weight: float
             target[term] = weight
 
 
-def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> ProjectFingerprint:
+def extract_project_fingerprint(
+    project_dir: Path,
+    brief_text: str = "",
+    scoper_config: Optional[Mapping[str, object]] = None,
+) -> ProjectFingerprint:
     """Extract dynamic project context with explicit per-source weights."""
     tokens: List[str] = []
     sources: List[str] = []
@@ -830,7 +973,15 @@ def extract_project_fingerprint(project_dir: Path, brief_text: str = "") -> Proj
     structural_sources: List[str] = []
     weighted: Dict[str, float] = {}
 
-    dir_tokens, lang_tokens = _scan_codebase_structure(project_dir)
+    extra_ext: Optional[Mapping[str, str]] = None
+    if scoper_config and isinstance(scoper_config.get("extra_extension_tokens"), Mapping):
+        extra_ext = scoper_config["extra_extension_tokens"]  # type: ignore[assignment]
+
+    dir_tokens, lang_tokens, truncated = _scan_codebase_structure(
+        project_dir, extra_extension_tokens=extra_ext
+    )
+    if truncated:
+        sources.append("truncated:true")
     if dir_tokens:
         src = f"dirs:{','.join(sorted(set(dir_tokens)))}"
         sources.append(src)
@@ -1004,6 +1155,7 @@ class ScopePlan:
     disabled_plugin_mcp_notes: List[str]
     library_total_skills: int
     library_total_plugins: int
+    paths: Optional[ScoperPaths] = None
 
 
 @dataclass(frozen=True)
@@ -1023,7 +1175,8 @@ def build_scope_plan(
     min_score: float = 1.5,
 ) -> ScopePlan:
     """Analyze a project dynamically and rank library + disabled-plugin items with BM25."""
-    fingerprint = extract_project_fingerprint(project_dir, brief_text=brief_text)
+    scoper_cfg = load_scoper_config(paths)
+    fingerprint = extract_project_fingerprint(project_dir, brief_text=brief_text, scoper_config=scoper_cfg)
     lib_skills = load_skill_catalog(paths.library_skills_dir)
     lib_plugins = load_plugin_catalog(paths.library_plugins_dir)
     disabled = _disabled_plugins(paths.config_json_path)
@@ -1059,6 +1212,7 @@ def build_scope_plan(
         disabled_plugin_mcp_notes=disabled_mcp_notes,
         library_total_skills=len(lib_skills),
         library_total_plugins=len(candidate_plugins),
+        paths=paths,
     )
 
 
@@ -1091,30 +1245,50 @@ def format_scope_preview(plan: ScopePlan) -> str:
     return "\n".join(lines)
 
 
+def _resolve_gemini_subpath(tilde_path: str, paths: Optional[ScoperPaths], expand_home: bool) -> str:
+    if not expand_home or not tilde_path.startswith("~/.gemini/"):
+        return tilde_path
+    base = paths.gemini_dir if paths is not None else (Path.home() / ".gemini").resolve()
+    rel = tilde_path[len("~/.gemini/"):]
+    return str((base / rel).resolve())
+
+
 def _build_skills_entries(
     recommended_skills: Sequence[str],
     disabled_plugin_skill_paths: Sequence[str],
+    paths: Optional[ScoperPaths] = None,
+    expand_home: bool = False,
 ) -> List[Dict[str, object]]:
     entries: List[Dict[str, object]] = []
     if recommended_skills:
         entries.append(
             {
-                "path": "~/.gemini/library/skills",
+                "path": _resolve_gemini_subpath("~/.gemini/library/skills", paths, expand_home),
                 "include_only": list(recommended_skills),
                 "_managed_by": "agy-scoper",
             }
         )
     for skill_path in disabled_plugin_skill_paths:
-        entries.append({"path": skill_path, "_managed_by": "agy-scoper"})
+        entries.append(
+            {
+                "path": _resolve_gemini_subpath(skill_path, paths, expand_home),
+                "_managed_by": "agy-scoper",
+            }
+        )
     return entries
 
 
-def _build_plugin_entries(library_subpath: str, items: Sequence[str]) -> List[Dict[str, object]]:
+def _build_plugin_entries(
+    library_subpath: str,
+    items: Sequence[str],
+    paths: Optional[ScoperPaths] = None,
+    expand_home: bool = False,
+) -> List[Dict[str, object]]:
     if not items:
         return []
     return [
         {
-            "path": library_subpath,
+            "path": _resolve_gemini_subpath(library_subpath, paths, expand_home),
             "include_only": list(items),
             "_managed_by": "agy-scoper",
         }
@@ -1160,7 +1334,7 @@ def _merge_managed_manifest(
     return True
 
 
-def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResult:
+def apply_scope_plan(plan: ScopePlan, approved: bool = False, expand_home: bool = False) -> ScopeApplyResult:
     """Write `.agents/skills.json`, `.agents/plugins.json`, and `.agents/agy-scoper.json` if approved."""
     if not approved:
         return ScopeApplyResult(written=False, skills_json_path=None, plugins_json_path=None)
@@ -1174,8 +1348,18 @@ def apply_scope_plan(plan: ScopePlan, approved: bool = False) -> ScopeApplyResul
     plugins_path = agents_dir / "plugins.json"
     scoper_state_path = agents_dir / "agy-scoper.json"
 
-    skills_entries = _build_skills_entries(plan.recommended_skills, plan.disabled_plugin_skill_paths)
-    plugin_entries = _build_plugin_entries("~/.gemini/library/plugins", plan.library_recommended_plugins)
+    skills_entries = _build_skills_entries(
+        plan.recommended_skills,
+        plan.disabled_plugin_skill_paths,
+        paths=plan.paths,
+        expand_home=expand_home,
+    )
+    plugin_entries = _build_plugin_entries(
+        "~/.gemini/library/plugins",
+        plan.library_recommended_plugins,
+        paths=plan.paths,
+        expand_home=expand_home,
+    )
 
     wrote_skills = _merge_managed_manifest(skills_path, skills_entries, backup_dir, ts)
     wrote_plugins = _merge_managed_manifest(plugins_path, plugin_entries, backup_dir, ts)
@@ -1259,8 +1443,38 @@ def _read_workspace_include_only(manifest_path: Path) -> Set[str]:
     return names
 
 
-def _to_budget_item(scope: str, item: CatalogItem) -> BudgetItem:
-    chars = len(item.searchable_text)
+def _read_workspace_skill_mounts(manifest_path: Path, paths: ScoperPaths) -> Tuple[Set[str], List[Path]]:
+    """Return library skill names and mounted plugin skill dirs from `.agents/skills.json`."""
+    if not manifest_path.is_file():
+        return set(), []
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8", errors="ignore"))
+    except json.JSONDecodeError:
+        return set(), []
+    names: Set[str] = set()
+    mounted_dirs: List[Path] = []
+    for entry in data.get("entries", []):
+        if not isinstance(entry, dict):
+            continue
+        for item in entry.get("include_only", []):
+            names.add(str(item))
+        raw_path = str(entry.get("path", ""))
+        if not entry.get("include_only") and raw_path:
+            if raw_path.startswith("~/.gemini/"):
+                resolved = paths.gemini_dir / raw_path[len("~/.gemini/"):]
+            else:
+                resolved = Path(raw_path).expanduser()
+            if resolved.is_dir():
+                mounted_dirs.append(resolved)
+    return names, mounted_dirs
+
+
+def _to_budget_item(scope: str, item: CatalogItem, measure: str = "metadata") -> BudgetItem:
+    if measure == "metadata":
+        text = item.full_text or item.searchable_text
+    else:
+        text = item.searchable_text
+    chars = len(text)
     return BudgetItem(
         scope=scope,
         kind=item.kind,
@@ -1273,30 +1487,42 @@ def _to_budget_item(scope: str, item: CatalogItem) -> BudgetItem:
 def audit_budget(
     paths: ScoperPaths,
     project_dir: Optional[Path] = None,
-    budget_limit_chars: int = DEFAULT_BUDGET_LIMIT_CHARS,
+    budget_limit_chars: Optional[int] = None,
+    measure: str = "metadata",
 ) -> BudgetReport:
     """Measure active global + workspace customization footprint."""
+    if budget_limit_chars is None:
+        scoper_cfg = load_scoper_config(paths) or {}
+        cfg_limit = scoper_cfg.get("budget_chars")
+        effective_limit = int(cfg_limit) if isinstance(cfg_limit, int) else DEFAULT_BUDGET_LIMIT_CHARS
+    else:
+        effective_limit = budget_limit_chars
+
     disabled = _disabled_plugins(paths.config_json_path)
     global_skills = load_skill_catalog(paths.config_skills_dir)
     global_plugins = [p for p in load_plugin_catalog(paths.config_plugins_dir) if p.dir_name not in disabled]
 
     items: List[BudgetItem] = []
-    items.extend(_to_budget_item("global", s) for s in global_skills)
-    items.extend(_to_budget_item("global", p) for p in global_plugins)
+    items.extend(_to_budget_item("global", s, measure=measure) for s in global_skills)
+    items.extend(_to_budget_item("global", p, measure=measure) for p in global_plugins)
 
     ws_skill_count = 0
     ws_plugin_count = 0
     scope_drift = False
     scope_drift_details = ""
     if project_dir is not None:
-        ws_skill_names = _read_workspace_include_only(project_dir / ".agents" / "skills.json")
+        ws_skill_names, mounted_skill_dirs = _read_workspace_skill_mounts(
+            project_dir / ".agents" / "skills.json", paths
+        )
         ws_plugin_names = _read_workspace_include_only(project_dir / ".agents" / "plugins.json")
         ws_skills = [s for s in load_skill_catalog(paths.library_skills_dir) if s.dir_name in ws_skill_names]
+        for mdir in mounted_skill_dirs:
+            ws_skills.extend(load_skill_catalog(mdir))
         ws_plugins = [p for p in load_plugin_catalog(paths.library_plugins_dir) if p.dir_name in ws_plugin_names]
         ws_skill_count = len(ws_skills)
         ws_plugin_count = len(ws_plugins)
-        items.extend(_to_budget_item("workspace", s) for s in ws_skills)
-        items.extend(_to_budget_item("workspace", p) for p in ws_plugins)
+        items.extend(_to_budget_item("workspace", s, measure=measure) for s in ws_skills)
+        items.extend(_to_budget_item("workspace", p, measure=measure) for p in ws_plugins)
 
         scoper_state_path = project_dir / ".agents" / "agy-scoper.json"
         if scoper_state_path.is_file():
@@ -1322,8 +1548,8 @@ def audit_budget(
         workspace_plugin_count=ws_plugin_count,
         total_chars=total_chars,
         estimated_tokens=total_chars // 4,
-        budget_limit_chars=budget_limit_chars,
-        budget_warning=total_chars > budget_limit_chars,
+        budget_limit_chars=effective_limit,
+        budget_warning=total_chars > effective_limit,
         heavy_items=heavy_items,
         scope_drift=scope_drift,
         scope_drift_details=scope_drift_details,
@@ -1334,6 +1560,7 @@ def format_budget_report(report: BudgetReport) -> str:
     """Render a human-readable budget audit report."""
     lines = [
         "=== agy-scoper Customization Budget Report ===",
+        "Note: Estimated from skill/plugin metadata; actual prompt size depends on Antigravity.",
         f"Active global:    {report.global_skill_count} skills, {report.global_plugin_count} plugins",
         f"Active workspace: {report.workspace_skill_count} skills, {report.workspace_plugin_count} plugins",
         f"Total footprint:  {report.total_chars} chars (~{report.estimated_tokens} tokens)",
@@ -1390,12 +1617,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scope.add_argument("--yes", action="store_true")
     p_scope.add_argument("--dry-run", action="store_true")
     p_scope.add_argument("--json", action="store_true", dest="as_json")
+    p_scope.add_argument("--expand-home", action="store_true", help="Write absolute paths instead of ~/...")
 
     for cmd_name in ("status", "audit"):
         p_stat = sub.add_parser(cmd_name, help="Inspect active global + workspace customization budget.")
         p_stat.add_argument("--gemini-dir", type=Path, default=None)
         p_stat.add_argument("--project", type=Path, default=None)
-        p_stat.add_argument("--budget-chars", type=int, default=DEFAULT_BUDGET_LIMIT_CHARS)
+        p_stat.add_argument("--budget-chars", type=int, default=None)
 
     return parser
 
@@ -1429,6 +1657,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not res.restored:
             print("No backup found to restore.")
             return 1
+        for w in res.warnings:
+            print(f"WARNING: {w}")
         print(f"Restored backup from: {res.backup_dir}")
         return 0
 
@@ -1460,7 +1690,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.dry_run:
             return 0
         approved = args.yes or _prompt_yes("\nWrite .agents/skills.json and .agents/plugins.json? [yes/N]: ")
-        res = apply_scope_plan(plan, approved=approved)
+        res = apply_scope_plan(plan, approved=approved, expand_home=args.expand_home)
         if not res.written:
             print("Scope cancelled. No workspace files were written.")
             return 1

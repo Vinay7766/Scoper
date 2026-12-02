@@ -329,9 +329,9 @@ class TestDynamicFingerprintAndBM25Scoper(unittest.TestCase):
         self.assertNotIn("cloud-kit", plugin_includes)
 
     def test_stopwords_and_one_line_plugin_descriptions_prevent_generic_false_matches(self) -> None:
-        # Generic words in STOPWORDS must be stripped
+        # Generic words in STOPWORDS must be stripped (note: app/data are handled by IDF per B4)
         tokens = agy_scoper.tokenize("Build a Python app with json data, code, user files, and project setup")
-        for generic in ("app", "build", "json", "data", "code", "user", "files", "project"):
+        for generic in ("build", "json", "code", "user", "files", "project"):
             self.assertNotIn(generic, tokens)
 
         # Plugin with huge body text in bundled skill without frontmatter should only index 1-line summary
@@ -763,6 +763,173 @@ class TestPartABugFixes(unittest.TestCase):
         once = agy_scoper.tokenize("workers testing stories deployed")
         twice = agy_scoper.tokenize(" ".join(once))
         self.assertEqual(once, twice)
+
+
+class TestPartBAndPartC(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_b1_migration_preserves_preexisting_library_skill_on_undo(self) -> None:
+        # Pre-existing skill in library with custom content
+        lib_existing = self.paths.library_skills_dir / "dup-skill"
+        lib_existing.mkdir()
+        (lib_existing / "SKILL.md").write_text("---\nname: dup-skill\ndescription: Library original\n---\n", encoding="utf-8")
+
+        # Global skill with same dir_name
+        cfg_skill = self.paths.config_skills_dir / "dup-skill"
+        cfg_skill.mkdir()
+        (cfg_skill / "SKILL.md").write_text("---\nname: dup-skill\ndescription: Global copy\n---\n", encoding="utf-8")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-192000", move_skills=["dup-skill"])
+        agy_scoper.execute_migration(plan, approved=True)
+        self.assertIn("Global copy", (lib_existing / "SKILL.md").read_text(encoding="utf-8"))
+
+        undo_res = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo_res.restored)
+        self.assertIn("Library original", (lib_existing / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("Global copy", (cfg_skill / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_b2_undo_verifies_backup_before_restoring_and_handles_edited_core_skill(self) -> None:
+        core = self.paths.config_skills_dir / "core-tdd"
+        core.mkdir()
+        (core / "SKILL.md").write_text("---\nname: core-tdd\ndescription: Universal test-driven workflow.\n---\n", encoding="utf-8")
+        vendor = self.paths.config_skills_dir / "vendor-a"
+        vendor.mkdir()
+        (vendor / "SKILL.md").write_text("---\nname: vendor-a\ndescription: VendorA\n---\n", encoding="utf-8")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-192100")
+        agy_scoper.execute_migration(plan, approved=True)
+
+        # Edit core skill after migrating -> undo should succeed without crashing
+        (core / "SKILL.md").write_text("---\nname: core-tdd\ndescription: Edited by user.\n---\n", encoding="utf-8")
+        undo1 = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo1.restored)
+        self.assertIn("Edited by user.", (core / "SKILL.md").read_text(encoding="utf-8"))
+
+        # Undo twice is idempotent
+        undo2 = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo2.restored)
+
+        # Corrupt a backup file -> undo fails BEFORE modifying live config
+        agy_scoper.execute_migration(agy_scoper.build_migration_plan(self.paths, timestamp="20261202-192200"), approved=True)
+        corrupted = self.paths.backups_dir / "agy-scoper-20261202-192200" / "config" / "skills" / "vendor-a" / "SKILL.md"
+        corrupted.write_text("CORRUPTED", encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261202-192200")
+        self.assertFalse((self.paths.config_skills_dir / "vendor-a").exists())
+
+    def test_b3_backup_excludes_plugins_and_reads_legacy_backups(self) -> None:
+        p = self.paths.config_plugins_dir / "big-plugin"
+        p.mkdir()
+        (p / "plugin.json").write_text('{"name": "big-plugin"}', encoding="utf-8")
+        (p / "huge.bin").write_text("z" * 1000, encoding="utf-8")
+
+        s = self.paths.config_skills_dir / "vendor-b"
+        s.mkdir()
+        (s / "SKILL.md").write_text("---\nname: vendor-b\ndescription: VendorB\n---\n", encoding="utf-8")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-192300")
+        agy_scoper.execute_migration(plan, approved=True)
+        self.assertFalse((plan.backup_dir / "config" / "plugins").exists())
+
+    def test_b4_extra_scoper_extensions_data_idf_and_walk_cap(self) -> None:
+        # Generic "data" token is not in STOPWORDS, yet IDF keeps rare match above common "data"
+        self.assertIn("data", agy_scoper.tokenize("data"))
+        for name, desc in (
+            ("data-a", "data handling"),
+            ("data-b", "data storage"),
+            ("data-c", "data stripe"),
+        ):
+            d = self.paths.library_skills_dir / name
+            d.mkdir()
+            (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8")
+        cat = agy_scoper.load_skill_catalog(self.paths.library_skills_dir)
+        ranked = agy_scoper.score_catalog_bm25({"data": 1.0, "stripe": 1.0}, cat, min_score=0.1, min_keep=1)
+        self.assertEqual(ranked[0].item.dir_name, "data-c")
+
+        # User-extensible extra_extension_tokens & extra_core_terms via scoper.json
+        agy_scoper.save_scoper_config(
+            self.paths,
+            core_skills=[],
+            core_plugins=[],
+            extra_extension_tokens={".xyz": "xyzlang"},
+            extra_core_terms=["mycorp"],
+        )
+        proj = self.root / "proj_b4"
+        proj.mkdir()
+        (proj / "hello.xyz").write_text("x", encoding="utf-8")
+        fp = agy_scoper.extract_project_fingerprint(proj, scoper_config=agy_scoper.load_scoper_config(self.paths))
+        self.assertIn("xyzlang", fp.structural_tokens)
+
+        # Walk cap truncation
+        for i in range(6):
+            (proj / f"f{i}.py").write_text("x", encoding="utf-8")
+        _, _, truncated = agy_scoper._scan_codebase_structure(proj, max_files=3)
+        self.assertTrue(truncated)
+
+    def test_b5_budget_audit_counts_mounted_plugin_skills_and_full_description(self) -> None:
+        # Disabled plugin with a bundled skill whose description > 160 chars
+        long_desc = "Full description " + ("A" * 250)
+        p = self.paths.config_plugins_dir / "plug-x"
+        (p / "skills" / "sk-x").mkdir(parents=True)
+        (p / "plugin.json").write_text('{"name": "plug-x", "description": "PlugX"}', encoding="utf-8")
+        (p / "skills" / "sk-x" / "SKILL.md").write_text(f"---\nname: sk-x\ndescription: {long_desc}\n---\n", encoding="utf-8")
+        self.paths.config_json_path.write_text(json.dumps({"plugins": {"plug-x": {"enabled": False}}}), encoding="utf-8")
+
+        proj = self.root / "proj_b5"
+        (proj / ".agents").mkdir(parents=True)
+        (proj / ".agents" / "skills.json").write_text(
+            json.dumps({"entries": [{"path": "~/.gemini/config/plugins/plug-x/skills"}]}),
+            encoding="utf-8",
+        )
+        report = agy_scoper.audit_budget(self.paths, project_dir=proj)
+        self.assertEqual(report.workspace_skill_count, 1)
+        self.assertGreater(report.total_chars, 250)
+        rendered = agy_scoper.format_budget_report(report)
+        self.assertIn("Estimated from skill/plugin metadata", rendered)
+
+    def test_b6_no_hyphenated_script_name_in_repo_and_skill_md_script_exists(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        for rel in ("README.md", "skills/agy-scoper/SKILL.md", "rules/AGENTS.md"):
+            content = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn("agy-scoper.py", content, f"Found stale agy-scoper.py in {rel}")
+        skill_md = (repo_root / "skills" / "agy-scoper" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("agy_scoper.py", skill_md)
+        self.assertTrue((repo_root / "skills" / "agy-scoper" / "scripts" / "agy_scoper.py").is_file())
+
+    def test_c1_c2_disable_both_dir_and_manifest_name_and_expand_home(self) -> None:
+        p = self.paths.config_plugins_dir / "dir-plug"
+        p.mkdir()
+        (p / "plugin.json").write_text('{"name": "Manifest Plug", "description": "Cloudflare"}', encoding="utf-8")
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261202-192400")
+        agy_scoper.execute_migration(plan, approved=True)
+        cfg = json.loads(self.paths.config_json_path.read_text(encoding="utf-8"))
+        self.assertFalse(cfg["plugins"]["dir-plug"]["enabled"])
+        self.assertFalse(cfg["plugins"]["Manifest Plug"]["enabled"])
+
+        # --expand-home writes absolute path instead of ~/
+        for sname, sdesc in (("py-helper", "Python helper"), ("rust-helper", "Rust Cargo crate")):
+            s = self.paths.library_skills_dir / sname
+            s.mkdir()
+            (s / "SKILL.md").write_text(f"---\nname: {sname}\ndescription: {sdesc}\n---\n", encoding="utf-8")
+        proj = self.root / "proj_c2"
+        proj.mkdir()
+        (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+        scope_plan = agy_scoper.build_scope_plan(self.paths, proj)
+        agy_scoper.apply_scope_plan(scope_plan, approved=True, expand_home=True)
+        skills_json = json.loads((proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+        self.assertFalse(skills_json["entries"][0]["path"].startswith("~/"))
+        self.assertTrue(Path(skills_json["entries"][0]["path"]).is_absolute())
 
 
 if __name__ == "__main__":

@@ -3,11 +3,11 @@
 `agy-scoper` gives each Antigravity workspace a minimal, reproducible customization profile — keeping universal tooling global while activating only the stack-relevant skills and plugins a project needs.
 
 ## Features
-- **Zero Hardcoding**: Dynamically parses `SKILL.md` YAML frontmatter, `plugin.json` (+ bundled skills), and actual project manifests (`package.json`, `pubspec.yaml`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `build.gradle*`, `wrangler.*`, `firebase.json`, `PRD.md`, `README.md`).
-- **Pure-Python BM25 Ranking**: Ranks library and disabled-plugin skills against your project fingerprint using stdlib-only BM25—zero external `pip` dependencies (Python 3.9+).
-- **Metadata-Driven Core vs. Library (`~/.gemini/scoper.json`)**: On `migrate`, `agy-scoper` generates an initial Core vs. Library suggestion from live `SKILL.md` / `plugin.json` metadata without hardcoded lists, lets you review/override any item in the consent preview, and saves your choices to `~/.gemini/scoper.json`.
-- **Consent-First Migration, SHA-256 Backups & 1-Click Undo**: Never modifies `~/.gemini/config/` without explicit approval. Creates a timestamped backup (`~/.gemini/backups/agy-scoper-<timestamp>/`) with SHA-256 checksums, atomic file writes, automatic rollback on error, and byte-for-byte `undo` verification.
-- **Scope Drift Detection (`.agents/agy-scoper.json`) & Budget Inspector (`status` / `audit`)**: Stores a SHA-256 project fingerprint hash in `.agents/agy-scoper.json` when `scope` runs, and warns in `status` / `audit` if your dependencies or briefs change (*"Scope drift detected — re-run `scope`"*).
+- **Live Discovery & User-Extensible Heuristics**: Discovery is live and the skill/plugin catalog is never hardcoded; two small heuristic tables (workflow terms and file-extension languages) are user-extensible via `~/.gemini/scoper.json` (`extra_core_terms`, `extra_extension_tokens`).
+- **Pure-Python BM25 Ranking**: Ranks library and disabled-plugin skills against your project's weighted structural & brief fingerprint using stdlib-only BM25—zero external `pip` dependencies (Python 3.9+).
+- **Metadata-Driven Core vs. Library (`~/.gemini/scoper.json`)**: On `migrate`, `agy-scoper` generates an initial Core vs. Library suggestion from live `SKILL.md` / `plugin.json` metadata, lets you review/override any item in the consent preview, and saves your choices to `~/.gemini/scoper.json`.
+- **Non-Destructive Workspace Merging**: `scope` preserves user-authored entries in `.agents/skills.json` and `.agents/plugins.json`, tags managed entries with `"_managed_by": "agy-scoper"`, and backs up existing files to `.agents/.agy-scoper-backup/` before writing.
+- **Scope Drift Detection (`.agents/agy-scoper.json`) & Budget Inspector (`status` / `audit`)**: Stores a SHA-256 structural project fingerprint hash in `.agents/agy-scoper.json` when `scope` runs, and warns in `status` / `audit` if your manifests or languages change.
 
 ## Quick Start
 
@@ -25,7 +25,7 @@ Apply with explicit consent (or use `--keep-skill` / `--move-skill` to customize
 ```bash
 python skills/agy-scoper/scripts/agy_scoper.py migrate
 ```
-Undo anytime (verifies SHA-256 backup checksums):
+Undo anytime (verifies SHA-256 backup checksums before restoring):
 ```bash
 python skills/agy-scoper/scripts/agy_scoper.py undo
 ```
@@ -39,6 +39,27 @@ Write `.agents/skills.json`, `.agents/plugins.json`, and `.agents/agy-scoper.jso
 ```bash
 python skills/agy-scoper/scripts/agy_scoper.py scope --project /path/to/repo
 ```
+Use `--expand-home` to write absolute paths instead of `~/...` if your environment does not expand `~/` in `.agents/` configs.
+
+## Safety Model
+- `--yes` bypasses the interactive terminal prompt, so the consent guarantee relies on the agent showing `--dry-run` output and getting explicit user approval first (as `skills/agy-scoper/SKILL.md` instructs).
+- **What is backed up on `migrate`**: skills being moved (`~/.gemini/config/skills/<moved>`), `~/.gemini/config/config.json`, `~/.gemini/scoper.json`, and any pre-existing library skills with colliding names (`library_preexisting/`).
+- **What is NOT backed up on `migrate`**: `~/.gemini/config/plugins/` (plugins are never moved, only toggled in `config.json`) and Core skills that stay in place.
+- `undo` verifies backup SHA-256 checksums before modifying any live file and skips live files that were edited after migration (printing a warning).
+
+## Compatibility Assumptions
+> TODO: verify against a live Antigravity install.
+
+1. `config.json` keys plugins by directory name (as a safeguard, `agy-scoper` writes both the directory name and `plugin.json` `name` when they differ).
+2. `~/` is expanded in `.agents/skills.json` and `.agents/plugins.json` `path` entries (pass `--expand-home` to write absolute paths instead).
+3. `include_only` filters discovered items by directory name one level deep.
+4. Unknown keys (such as `"_managed_by": "agy-scoper"`) in `entries` objects are ignored by Antigravity.
+
+### Manual Verification Checklist
+- [ ] Disable a plugin in `config.json` and confirm Antigravity unloads its tools.
+- [ ] Add a `"~/"`-prefixed `path` in `.agents/skills.json` and confirm Antigravity loads those skills in a new conversation.
+- [ ] Confirm `include_only` loads only the listed skills.
+- [ ] Confirm `"_managed_by": "agy-scoper"` does not cause a schema error in `.agents/skills.json`.
 
 ## Running Tests
 ```bash
