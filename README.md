@@ -22,7 +22,7 @@ Installing multiple plugins and skill packs globally forces Antigravity to load 
 
 | | Without `agy-scoper` | With `agy-scoper` |
 | :--- | :--- | :--- |
-| **Global Footprint** | All 50+ skills & 10+ plugins loaded in every project | Only your chosen universal core stays global (`~/.gemini/scoper.json`) |
+| **Global Footprint** | All 50+ skills (`~/.gemini/config/skills/`, `~/.agents/skills/`) & 10+ plugins loaded in every project | Only your chosen universal core stays global (`~/.gemini/scoper.json`, plus optional `extra_global_skill_dirs`) |
 | **Per-Project Context** | Unrelated stacks (Canva, Cloudflare, Figma) eat budget | Only BM25-matched skills/plugins load via `.agents/` |
 | **Existing `.agents/` Files** | Manual JSON editing per repository | Non-destructive merge preserving your custom entries |
 | **Safety** | Risky manual folder moves | Consent preview + SHA-256 verified backup + **1-click `undo`** |
