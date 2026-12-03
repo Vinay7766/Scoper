@@ -151,6 +151,7 @@ class ClassificationResult:
     core_plugins: List[CatalogItem]
     library_plugins: List[CatalogItem]
     from_user_config: bool
+    duplicate_skills: List[CatalogItem] = field(default_factory=list)
 
 
 def _is_skill_dir(entry: Path) -> bool:
@@ -294,6 +295,26 @@ def load_skill_catalog(skills_dir: Path) -> List[CatalogItem]:
 def load_plugin_catalog(plugins_dir: Path) -> List[CatalogItem]:
     """Load live metadata for all plugins under `plugins_dir`."""
     return [parse_plugin_metadata(p) for p in discover_plugins(plugins_dir)]
+
+
+def find_duplicate_global_skills(
+    paths: ScoperPaths,
+    scoper_cfg: Optional[Mapping[str, object]] = None,
+) -> List[CatalogItem]:
+    """Return non-primary duplicate skill directories found in lower-priority global roots."""
+    extra_paths: List[Path] = []
+    if scoper_cfg and isinstance(scoper_cfg.get("extra_global_skill_dirs"), list):
+        extra_paths = [Path(str(p)) for p in scoper_cfg["extra_global_skill_dirs"]]
+
+    seen_names: Set[str] = set()
+    duplicates: List[CatalogItem] = []
+    for root in paths.global_skill_dirs(extra_paths):
+        for item in load_skill_catalog(root):
+            if item.dir_name in seen_names:
+                duplicates.append(item)
+            else:
+                seen_names.add(item.dir_name)
+    return duplicates
 
 
 def load_global_skill_catalog(
@@ -459,12 +480,14 @@ def classify_items(
     core_plugins = [p for p in plugins if p.dir_name in core_plugin_set]
     library_plugins = [p for p in plugins if p.dir_name not in core_plugin_set]
 
+    duplicate_skills = find_duplicate_global_skills(paths, user_cfg)
     return ClassificationResult(
         core_skills=core_skills,
         library_skills=library_skills,
         core_plugins=core_plugins,
         library_plugins=library_plugins,
         from_user_config=user_cfg is not None,
+        duplicate_skills=duplicate_skills,
     )
 
 
@@ -547,6 +570,10 @@ def format_consent_preview(plan: MigrationPlan) -> str:
     lines.append("")
     lines.append(f"Stack/Domain plugins to disable in config.json ({len(c.library_plugins)}):")
     lines.extend(f"  [DISABLE] {p.dir_name}" for p in c.library_plugins)
+    if c.duplicate_skills:
+        lines.append("")
+        lines.append(f"Duplicate global skill copies to archive & remove ({len(c.duplicate_skills)}):")
+        lines.extend(f"  [DUPLICATE] {d.dir_name} ({d.path.parent})" for d in c.duplicate_skills)
     return "\n".join(lines)
 
 
@@ -651,7 +678,21 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
     scoper_existed = paths.scoper_config_path.is_file()
     _copy_if_exists(paths.scoper_config_path, plan.backup_dir / "scoper.json")
 
+    duplicate_entries: List[Dict[str, str]] = []
+    backup_dups_dir = plan.backup_dir / "duplicates"
+    for idx, dup in enumerate(plan.classification.duplicate_skills, start=1):
+        rel_name = f"{idx}_{dup.dir_name}"
+        _copy_if_exists(dup.path, backup_dups_dir / rel_name)
+        duplicate_entries.append(
+            {
+                "dir_name": dup.dir_name,
+                "source_root": str(dup.path.parent),
+                "backup_rel": f"duplicates/{rel_name}",
+            }
+        )
+
     checksums = _hash_tree(backup_config)
+    duplicate_checksums = _hash_tree(backup_dups_dir)
     skill_sources = {s.dir_name: str(s.path.parent) for s in plan.classification.library_skills}
     manifest: Dict[str, object] = {
         "schema_version": 2,
@@ -659,6 +700,8 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
         "status": "in_progress",
         "moved_skills": [s.dir_name for s in plan.classification.library_skills],
         "skill_sources": skill_sources,
+        "duplicate_entries": duplicate_entries,
+        "duplicate_checksums": duplicate_checksums,
         "moved_plugins": [],
         "disabled_plugins": [p.dir_name for p in plan.classification.library_plugins],
         "preexisting_library": [],
@@ -674,6 +717,9 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
             paths.library_skills_dir,
             preexisting_backup_dir=preexisting_dir,
         )
+        for dup in plan.classification.duplicate_skills:
+            if dup.path.exists():
+                _rmtree_force(dup.path)
         # C1: Disable both directory name and manifest name (if different) in config.json
         plugin_keys: List[str] = []
         for p in plan.classification.library_plugins:
@@ -782,6 +828,8 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     moved_plugins: List[str] = []
     preexisting_library: List[str] = []
     skill_sources: Dict[str, str] = {}
+    duplicate_entries: List[Dict[str, str]] = []
+    duplicate_checksums: Dict[str, str] = {}
     scoper_existed = False
     checksums: Dict[str, str] = {}
     if manifest_path.is_file():
@@ -793,6 +841,12 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         raw_sources = manifest.get("skill_sources")
         if isinstance(raw_sources, dict):
             skill_sources = {str(k): str(v) for k, v in raw_sources.items()}
+        raw_dups = manifest.get("duplicate_entries")
+        if isinstance(raw_dups, list):
+            duplicate_entries = [dict(d) for d in raw_dups if isinstance(d, dict)]
+        raw_dup_cs = manifest.get("duplicate_checksums")
+        if isinstance(raw_dup_cs, dict):
+            duplicate_checksums = {str(k): str(v) for k, v in raw_dup_cs.items()}
         raw_checksums = manifest.get("checksums")
         if isinstance(raw_checksums, dict):
             checksums = {str(k): str(v) for k, v in raw_checksums.items()}
@@ -803,6 +857,12 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
             backup_file = backup_config / Path(rel_posix)
             if not backup_file.is_file() or _sha256_file(backup_file) != expected_hash:
                 raise RuntimeError(f"Backup integrity check failed for {rel_posix}; live config untouched.")
+    if duplicate_checksums:
+        backup_dups_dir = backup_dir / "duplicates"
+        for rel_posix, expected_hash in duplicate_checksums.items():
+            backup_file = backup_dups_dir / Path(rel_posix)
+            if not backup_file.is_file() or _sha256_file(backup_file) != expected_hash:
+                raise RuntimeError(f"Duplicate backup integrity check failed for {rel_posix}; live config untouched.")
 
     warnings: List[str] = []
     restored_targets: List[Tuple[Path, str]] = []
@@ -817,6 +877,11 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     restored_targets.extend(
         _restore_dir_from_backup(backup_config / "plugins", paths.config_plugins_dir, warnings)
     )
+    for dup in duplicate_entries:
+        dup_src = backup_dir / Path(dup.get("backup_rel", ""))
+        dup_dst = Path(dup.get("source_root", "")) / dup.get("dir_name", "")
+        if dup_src.is_dir() and dup.get("dir_name"):
+            _restore_entry_from_backup(dup_src, dup_dst, backup_dir, warnings)
 
     backup_cfg_json = backup_config / "config.json"
     if backup_cfg_json.is_file():

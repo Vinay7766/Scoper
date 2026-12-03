@@ -1017,6 +1017,58 @@ class TestMultiRootGlobalSkills(unittest.TestCase):
         report = agy_scoper.audit_budget(self.paths)
         self.assertEqual(report.global_skill_count, 2)
 
+    def test_duplicate_skills_across_two_and_three_roots_migrated_and_restored(self) -> None:
+        # Same skill dir_name in 3 global roots with different contents
+        self._make_skill(self.paths.config_skills_dir, "dup-vendor", "Config copy v1")
+        self._make_skill(self.paths.agents_skills_dir, "dup-vendor", "Agents copy v2")
+        cli_skills = self.paths.gemini_dir / "antigravity-cli" / "skills"
+        self._make_skill(cli_skills, "dup-vendor", "CLI copy v3")
+
+        # Also pre-existing library skill with same name
+        lib_existing = self._make_skill(self.paths.library_skills_dir, "dup-vendor", "Preexisting library copy")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261203-193500", move_skills=["dup-vendor"])
+        preview = agy_scoper.format_consent_preview(plan)
+        self.assertIn("DUPLICATE", preview)
+        self.assertEqual(len(plan.classification.duplicate_skills), 2)
+
+        res = agy_scoper.execute_migration(plan, approved=True)
+        self.assertTrue(res.executed)
+        # No duplicate or orphaned copies remain in any global root
+        self.assertFalse((self.paths.config_skills_dir / "dup-vendor").exists())
+        self.assertFalse((self.paths.agents_skills_dir / "dup-vendor").exists())
+        self.assertFalse((cli_skills / "dup-vendor").exists())
+        # Primary copy is in library
+        self.assertIn("Config copy v1", (lib_existing / "SKILL.md").read_text(encoding="utf-8"))
+
+        # Undo restores every original copy byte-for-byte + preexisting library copy
+        undo_res = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo_res.restored)
+        self.assertTrue(undo_res.verified_checksums)
+        self.assertIn("Config copy v1", (self.paths.config_skills_dir / "dup-vendor" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("Agents copy v2", (self.paths.agents_skills_dir / "dup-vendor" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("CLI copy v3", (cli_skills / "dup-vendor" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("Preexisting library copy", (lib_existing / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_interrupted_migration_with_duplicates_rolls_back_all_copies(self) -> None:
+        self._make_skill(self.paths.config_skills_dir, "dup-rb", "Config rb")
+        self._make_skill(self.paths.agents_skills_dir, "dup-rb", "Agents rb")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261203-193600", move_skills=["dup-rb"])
+        orig_save = agy_scoper.save_scoper_config
+
+        def _boom(*args, **kwargs):
+            raise OSError("disk full")
+
+        agy_scoper.save_scoper_config = _boom
+        try:
+            with self.assertRaises(RuntimeError):
+                agy_scoper.execute_migration(plan, approved=True)
+            self.assertIn("Config rb", (self.paths.config_skills_dir / "dup-rb" / "SKILL.md").read_text(encoding="utf-8"))
+            self.assertIn("Agents rb", (self.paths.agents_skills_dir / "dup-rb" / "SKILL.md").read_text(encoding="utf-8"))
+        finally:
+            agy_scoper.save_scoper_config = orig_save
+
 
 class TestSubfolderManifestsAndActivate(unittest.TestCase):
     def setUp(self) -> None:
