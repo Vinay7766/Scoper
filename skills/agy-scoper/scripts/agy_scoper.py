@@ -114,7 +114,14 @@ class ScoperPaths:
         """Return deduplicated global skill root directories in priority order."""
         seen: Set[Path] = set()
         roots: List[Path] = []
-        for candidate in (self.config_skills_dir, self.agents_skills_dir, *extra_dirs):
+        candidates = (
+            self.config_skills_dir,
+            self.gemini_dir / "skills",
+            self.gemini_dir / "antigravity-cli" / "skills",
+            self.agents_skills_dir,
+            *extra_dirs,
+        )
+        for candidate in candidates:
             resolved = candidate.expanduser().resolve()
             if resolved not in seen:
                 seen.add(resolved)

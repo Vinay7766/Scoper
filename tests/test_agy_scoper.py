@@ -961,6 +961,8 @@ class TestMultiRootGlobalSkills(unittest.TestCase):
 
         extra_dir = self.root / "custom_global_skills"
         self._make_skill(extra_dir, "extra-vendor", "Extra global skill")
+        self._make_skill(self.paths.gemini_dir / "skills", "gem-root-skill", "Gemini root skill")
+        self._make_skill(self.paths.gemini_dir / "antigravity-cli" / "skills", "cli-root-skill", "CLI root skill")
         agy_scoper.save_scoper_config(
             self.paths,
             core_skills=["core-tdd"],
@@ -970,7 +972,10 @@ class TestMultiRootGlobalSkills(unittest.TestCase):
 
         catalog = agy_scoper.load_global_skill_catalog(self.paths, agy_scoper.load_scoper_config(self.paths))
         by_name = {c.dir_name: c for c in catalog}
-        self.assertEqual(set(by_name.keys()), {"core-tdd", "shared-skill", "agents-vendor", "extra-vendor"})
+        self.assertEqual(
+            set(by_name.keys()),
+            {"core-tdd", "shared-skill", "agents-vendor", "extra-vendor", "gem-root-skill", "cli-root-skill"},
+        )
         # config/skills takes precedence on duplicate dir_name
         self.assertIn("Config version", by_name["shared-skill"].description)
 
