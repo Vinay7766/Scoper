@@ -1047,6 +1047,25 @@ class TestSubfolderManifestsAndActivate(unittest.TestCase):
         self.assertIn("hono", fp.structural_tokens)
         self.assertNotIn("should_ignore", fp.structural_tokens)
 
+    def test_scope_scores_enabled_non_core_config_plugins_too(self) -> None:
+        # Both plugins are currently ENABLED in config.json (not disabled)
+        for dname, desc in (("cf-plug", "Cloudflare Workers wrangler"), ("fb-plug", "Firebase Firestore")):
+            p = self.paths.config_plugins_dir / dname
+            p.mkdir()
+            (p / "plugin.json").write_text(json.dumps({"name": dname, "description": desc}), encoding="utf-8")
+        agy_scoper.save_scoper_config(self.paths, core_skills=[], core_plugins=[])
+        self.paths.config_json_path.write_text(
+            json.dumps({"plugins": {"cf-plug": {"enabled": True}, "fb-plug": {"enabled": True}}}),
+            encoding="utf-8",
+        )
+
+        proj = self.root / "cf_only"
+        (proj / "worker").mkdir(parents=True)
+        (proj / "worker" / "wrangler.toml").write_text('name = "w"\n', encoding="utf-8")
+        plan = agy_scoper.build_scope_plan(self.paths, proj)
+        self.assertIn("cf-plug", plan.recommended_plugins)
+        self.assertEqual(plan.disabled_plugin_skill_paths, [])
+
     def test_activate_toggles_plugins_and_aborts_on_malformed_config_json(self) -> None:
         # Installed plugins: core-plug, cf-dir (manifest name "Cloudflare Pack"), figma-plug
         for dname, mname, desc in (
