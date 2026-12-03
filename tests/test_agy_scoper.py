@@ -720,6 +720,12 @@ class TestPartABugFixes(unittest.TestCase):
         (proj / "main.go").write_text("package main\n", encoding="utf-8")
         self.assertTrue(agy_scoper.audit_budget(self.paths, project_dir=proj).scope_drift)
 
+        # Older schema_version (v1) warns without false drift
+        (proj / ".agents" / "agy-scoper.json").write_text(json.dumps({"fingerprint_sha256": "old"}), encoding="utf-8")
+        v1_report = agy_scoper.audit_budget(self.paths, project_dir=proj)
+        self.assertFalse(v1_report.scope_drift)
+        self.assertIn("Older agy-scoper.json", v1_report.scope_drift_details)
+
     def test_a5_weighted_fingerprint_outranks_prose_and_backward_compat(self) -> None:
         for name, desc in (("alpha-tool", "Alpha integration"), ("beta-tool", "Beta integration")):
             d = self.paths.library_skills_dir / name
@@ -1109,6 +1115,8 @@ class TestSubfolderManifestsAndActivate(unittest.TestCase):
         self.assertTrue(cfg["plugins"]["cf-dir"]["enabled"])
         self.assertTrue(cfg["plugins"]["Cloudflare Pack"]["enabled"])
         self.assertFalse(cfg["plugins"]["figma-plug"]["enabled"])
+        # Backup of config.json was created before activate modified it
+        self.assertTrue(any(p.name.startswith("activate-") for p in self.paths.backups_dir.iterdir()))
 
         # Malformed config.json aborts cleanly without modification
         bad_cfg = '{"theme": "light",}'

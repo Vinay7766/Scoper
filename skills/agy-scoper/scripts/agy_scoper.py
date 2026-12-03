@@ -1539,6 +1539,7 @@ def _set_plugins_enabled_in_config_json(
     config_json_path: Path,
     enabled_items: Sequence[CatalogItem],
     disabled_items: Sequence[CatalogItem],
+    backup_dir: Optional[Path] = None,
 ) -> None:
     data: Dict[str, object] = {}
     if config_json_path.is_file():
@@ -1549,6 +1550,9 @@ def _set_plugins_enabled_in_config_json(
         if not isinstance(loaded, dict):
             raise RuntimeError(f"{config_json_path} must contain a top-level JSON object; refusing to modify it.")
         data = loaded
+        if backup_dir is not None:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(config_json_path, backup_dir / "config.json")
     plugins_map = data.get("plugins")
     if plugins_map is None:
         plugins_map = {}
@@ -1572,13 +1576,16 @@ def _set_plugins_enabled_in_config_json(
 
 
 def execute_activate(plan: ActivatePlan, approved: bool = False) -> ActivateResult:
-    """Apply an ActivatePlan to `~/.gemini/config/config.json` atomically."""
+    """Apply an ActivatePlan to `~/.gemini/config/config.json` atomically after backing it up."""
     if not approved:
         return ActivateResult(updated=False, enabled_plugins=[], disabled_plugins=[])
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_dir = plan.paths.backups_dir / f"activate-{ts}"
     _set_plugins_enabled_in_config_json(
         plan.paths.config_json_path,
         plan.enabled_plugins,
         plan.disabled_plugins,
+        backup_dir=backup_dir,
     )
     return ActivateResult(
         updated=True,
@@ -1742,6 +1749,8 @@ def audit_budget(
                     if current_hash != saved_hash:
                         scope_drift = True
                         scope_drift_details = "Scope drift detected — re-run `scope` to refresh .agents/ manifests."
+                elif not isinstance(schema_ver, int) or schema_ver < 2:
+                    scope_drift_details = "Older agy-scoper.json schema detected — re-run `scope` to upgrade."
             except json.JSONDecodeError:
                 pass
 
@@ -1779,6 +1788,8 @@ def format_budget_report(report: BudgetReport) -> str:
         lines.append("OK: Active footprint is within budget threshold.")
     if report.scope_drift:
         lines.append(f"DRIFT WARNING: {report.scope_drift_details}")
+    elif report.scope_drift_details:
+        lines.append(f"NOTICE: {report.scope_drift_details}")
 
     if report.heavy_items:
         lines.append("")
