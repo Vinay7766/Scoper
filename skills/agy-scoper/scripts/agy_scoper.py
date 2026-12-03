@@ -1984,10 +1984,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.dry_run:
             return 0
         approved = args.yes or _prompt_yes("\nWrite .agents/skills.json and .agents/plugins.json? [yes/N]: ")
-        res = apply_scope_plan(plan, approved=approved, expand_home=args.expand_home)
-        if not res.written:
+        if not approved:
             print("Scope cancelled. No workspace files were written.")
             return 1
+        res = apply_scope_plan(plan, approved=True, expand_home=args.expand_home)
         print(f"Wrote {res.skills_json_path} and {res.plugins_json_path}")
         if args.activate:
             act_plan = build_activate_plan(paths, project_dir)
