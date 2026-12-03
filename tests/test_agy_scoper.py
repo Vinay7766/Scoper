@@ -1062,6 +1062,7 @@ class TestSubfolderManifestsAndActivate(unittest.TestCase):
         proj = self.root / "cf_only"
         (proj / "worker").mkdir(parents=True)
         (proj / "worker" / "wrangler.toml").write_text('name = "w"\n', encoding="utf-8")
+        (proj / "README.md").write_text("Cloudflare Workers edge service", encoding="utf-8")
         plan = agy_scoper.build_scope_plan(self.paths, proj)
         self.assertIn("cf-plug", plan.recommended_plugins)
         self.assertEqual(plan.disabled_plugin_skill_paths, [])

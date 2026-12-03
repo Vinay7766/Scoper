@@ -1284,10 +1284,10 @@ def build_scope_plan(
     for match in plugin_matches:
         if match.item.path.parent == paths.library_plugins_dir:
             lib_plugin_names.append(match.item.dir_name)
-        elif match.item.path.parent == paths.config_plugins_dir:
+        elif match.item.path.parent == paths.config_plugins_dir and match.item.dir_name in disabled:
             if discover_skills(match.item.path / "skills"):
                 disabled_skill_paths.append(f"~/.gemini/config/plugins/{match.item.dir_name}/skills")
-            if match.item.dir_name in disabled and (match.item.path / "mcp_config.json").is_file():
+            if (match.item.path / "mcp_config.json").is_file():
                 disabled_mcp_notes.append(match.item.dir_name)
 
     return ScopePlan(
