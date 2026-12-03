@@ -1389,7 +1389,7 @@ def build_scope_plan(
     for match in plugin_matches:
         if match.item.path.parent == paths.library_plugins_dir:
             lib_plugin_names.append(match.item.dir_name)
-        elif match.item.path.parent == paths.config_plugins_dir and match.item.dir_name in disabled:
+        elif match.item.path.parent == paths.config_plugins_dir and _is_plugin_disabled(match.item, disabled):
             if discover_skills(match.item.path / "skills"):
                 disabled_skill_paths.append(f"~/.gemini/config/plugins/{match.item.dir_name}/skills")
             if (match.item.path / "mcp_config.json").is_file():
@@ -1730,6 +1730,11 @@ class BudgetReport:
     scope_drift_details: str = ""
 
 
+def _is_plugin_disabled(plugin: CatalogItem, disabled_keys: Set[str]) -> bool:
+    """Match disabled plugins by exact directory name or manifest name (never substring)."""
+    return plugin.dir_name in disabled_keys or (bool(plugin.name) and plugin.name in disabled_keys)
+
+
 def _disabled_plugins(config_json_path: Path) -> Set[str]:
     if not config_json_path.is_file():
         return set()
@@ -1819,7 +1824,7 @@ def audit_budget(
 
     disabled = _disabled_plugins(paths.config_json_path)
     global_skills = load_global_skill_catalog(paths, scoper_cfg)
-    global_plugins = [p for p in load_plugin_catalog(paths.config_plugins_dir) if p.dir_name not in disabled]
+    global_plugins = [p for p in load_plugin_catalog(paths.config_plugins_dir) if not _is_plugin_disabled(p, disabled)]
 
     items: List[BudgetItem] = []
     items.extend(_to_budget_item("global", s, measure=measure) for s in global_skills)

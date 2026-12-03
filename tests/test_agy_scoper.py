@@ -1258,6 +1258,58 @@ class TestSubfolderManifestsAndActivate(unittest.TestCase):
         self.assertTrue(cfg["plugins"]["cf-dir"]["enabled"])
         self.assertFalse(cfg["plugins"]["figma-plug"]["enabled"])
 
+    def test_disabled_plugin_matching_dir_and_manifest_name_without_substrings(self) -> None:
+        # 1) Plugin with different dir_name ("cf-dir") and manifest name ("Cloudflare Pack"), disabled via manifest name
+        p1 = self.paths.config_plugins_dir / "cf-dir"
+        (p1 / "skills" / "cf-skill").mkdir(parents=True)
+        (p1 / "plugin.json").write_text(
+            json.dumps({"name": "Cloudflare Pack", "description": "Cloudflare Workers wrangler"}),
+            encoding="utf-8",
+        )
+        (p1 / "skills" / "cf-skill" / "SKILL.md").write_text(
+            "---\nname: cf-skill\ndescription: Cloudflare Workers\n---\n",
+            encoding="utf-8",
+        )
+        # 2) Similar-named plugin ("cf") enabled, and ("cf-extra") disabled via dir_name while enabled via manifest name
+        p2 = self.paths.config_plugins_dir / "cf"
+        p2.mkdir()
+        (p2 / "plugin.json").write_text(json.dumps({"name": "cf", "description": "Short CF"}), encoding="utf-8")
+
+        p3 = self.paths.config_plugins_dir / "cf-extra"
+        p3.mkdir()
+        (p3 / "plugin.json").write_text(json.dumps({"name": "CF Extra", "description": "Extra"}), encoding="utf-8")
+
+        self.paths.config_json_path.write_text(
+            json.dumps(
+                {
+                    "plugins": {
+                        "Cloudflare Pack": {"enabled": False},
+                        "cf": {"enabled": True},
+                        "cf-extra": {"enabled": False},
+                        "CF Extra": {"enabled": True},
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # audit_budget must count only "cf" (1 active plugin), NOT "cf-dir" or "cf-extra"
+        report = agy_scoper.audit_budget(self.paths)
+        self.assertEqual(report.global_plugin_count, 1)
+
+        # build_scope_plan must recognize "cf-dir" as disabled via "Cloudflare Pack" and mount its skills/
+        proj = self.root / "cf_match_proj"
+        (proj / "worker").mkdir(parents=True)
+        (proj / "worker" / "wrangler.toml").write_text('name = "w"\n', encoding="utf-8")
+        (proj / "README.md").write_text("Cloudflare Workers wrangler", encoding="utf-8")
+        plan = agy_scoper.build_scope_plan(self.paths, proj)
+        self.assertIn("~/.gemini/config/plugins/cf-dir/skills", plan.disabled_plugin_skill_paths)
+
+        # Malformed config.json does not crash read-only audit_budget
+        self.paths.config_json_path.write_text('{"plugins": {', encoding="utf-8")
+        report_bad = agy_scoper.audit_budget(self.paths)
+        self.assertEqual(report_bad.global_plugin_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
