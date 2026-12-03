@@ -120,10 +120,11 @@ Evaluated on a synthetic 20-skill / 6-plugin fixture (`python tests/eval_scope.p
 
 ## Safety Model
 - **100% Local & Offline:** Zero network calls or telemetry; never reads `.env`, `*.key`, `*.pem`, or credentials.
-- **Consent Gate:** `--yes` bypasses the interactive terminal prompt, so the consent guarantee relies on the agent showing `--dry-run` output and getting explicit user approval first (as [SKILL.md](skills/agy-scoper/SKILL.md) instructs).
-- **What IS Backed Up on `migrate`:** Skills being moved (`~/.gemini/config/skills/<moved>`), `~/.gemini/config/config.json`, `~/.gemini/scoper.json`, and any colliding pre-existing library skills (`library_preexisting/`).
+- **Separate Consent & `--yes`:** `scope --activate` prompts separately for workspace `.agents/` writes and global `config.json` plugin activation. Passing `--yes` bypasses **both** interactive prompts (so the consent guarantee relies on the agent showing `--dry-run` output and getting explicit user approval first, as [SKILL.md](skills/agy-scoper/SKILL.md) instructs).
+- **What IS Backed Up on `migrate`:** Primary skills being moved (`~/.gemini/config/skills/<moved>`), duplicate skill copies across other global roots (`duplicates/`), `~/.gemini/config/config.json`, `~/.gemini/scoper.json`, and colliding pre-existing library skills (`library_preexisting/`).
 - **What is NOT Backed Up on `migrate`:** `~/.gemini/config/plugins/` (plugins are never moved, only toggled in `config.json`) and Core skills that stay in place.
-- **Atomic Auto-Rollback & Verified `undo`:** Writes use temp-file + `os.replace()`. `undo` verifies SHA-256 backup checksums before modifying any live file and skips live files edited after migration (printing a warning). `activate` also backs up `config.json` before toggling plugins.
+- **Atomic Auto-Rollback & Conflict-Safe `undo`:** Writes use temp-file + `os.replace()`. `undo` verifies SHA-256 backup checksums before modifying any live file and preserves post-migration user edits to `config.json`, `scoper.json`, or skills (printing a conflict warning instead of overwriting). `activate` also backs up `config.json` before toggling plugins.
+- **Plugin Identifier Matching:** Disabled-plugin checks match exact directory names and `plugin.json` `name` fields (no substring matching).
 - See [SECURITY.md](SECURITY.md) for full details.
 
 ## Product Boundaries & Known Limitations
