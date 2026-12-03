@@ -123,8 +123,14 @@ Evaluated on a synthetic 20-skill / 6-plugin fixture (`python tests/eval_scope.p
 - **Consent Gate:** `--yes` bypasses the interactive terminal prompt, so the consent guarantee relies on the agent showing `--dry-run` output and getting explicit user approval first (as [SKILL.md](skills/agy-scoper/SKILL.md) instructs).
 - **What IS Backed Up on `migrate`:** Skills being moved (`~/.gemini/config/skills/<moved>`), `~/.gemini/config/config.json`, `~/.gemini/scoper.json`, and any colliding pre-existing library skills (`library_preexisting/`).
 - **What is NOT Backed Up on `migrate`:** `~/.gemini/config/plugins/` (plugins are never moved, only toggled in `config.json`) and Core skills that stay in place.
-- **Atomic Auto-Rollback & Verified `undo`:** Writes use temp-file + `os.replace()`. `undo` verifies SHA-256 backup checksums before modifying any live file and skips live files edited after migration (printing a warning).
+- **Atomic Auto-Rollback & Verified `undo`:** Writes use temp-file + `os.replace()`. `undo` verifies SHA-256 backup checksums before modifying any live file and skips live files edited after migration (printing a warning). `activate` also backs up `config.json` before toggling plugins.
 - See [SECURITY.md](SECURITY.md) for full details.
+
+## Product Boundaries & Known Limitations
+- **New Conversation Reload:** Antigravity only reloads `.agents/skills.json` and `config.json` at the start of a new conversation (for the current conversation, [SKILL.md](skills/agy-scoper/SKILL.md) instructs the agent to read newly scoped `SKILL.md` files directly via `read_file`).
+- **Single Global `config.json`:** Because `activate` writes to `~/.gemini/config/config.json`, running `activate` in Project A toggles plugins globally; avoid running conflicting `activate` profiles across simultaneously open projects.
+- **Standalone Global MCP Servers:** MCP servers configured outside plugins (e.g., global `mcp_config.json`) remain global; `agy-scoper` only toggles plugins in `config.json`.
+- **Budget Estimates:** `status` / `audit` estimates character/token load from skill/plugin metadata (configurable via `"budget_chars"` in `~/.gemini/scoper.json`); actual prompt size and eviction depend on Antigravity.
 
 <details>
 <summary><strong>Compatibility Assumptions (TODO: verify against a live Antigravity install)</strong></summary>
