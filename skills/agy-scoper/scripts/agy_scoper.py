@@ -1897,16 +1897,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_scope.add_argument("--brief", default="", help="Optional inline brief text.")
     p_scope.add_argument("--top", type=int, default=5)
     p_scope.add_argument("--min-score", type=float, default=1.5)
-    p_scope.add_argument("--yes", action="store_true")
+    p_scope.add_argument(
+        "--yes",
+        action="store_true",
+        help="Non-interactive: approve workspace manifest writes (and global config.json if --activate is set).",
+    )
     p_scope.add_argument("--dry-run", action="store_true")
     p_scope.add_argument("--json", action="store_true", dest="as_json")
     p_scope.add_argument("--expand-home", action="store_true", help="Write absolute paths instead of ~/...")
-    p_scope.add_argument("--activate", action="store_true", help="Also toggle plugins in config.json for this project.")
+    p_scope.add_argument("--activate", action="store_true", help="Also toggle plugins in config.json (asks separate consent unless --yes).")
 
     p_act = sub.add_parser("activate", help="Enable core + project-matched plugins in config.json and disable others.")
     p_act.add_argument("--gemini-dir", type=Path, default=None)
     p_act.add_argument("--project", type=Path, default=Path.cwd())
-    p_act.add_argument("--yes", action="store_true")
+    p_act.add_argument("--yes", action="store_true", help="Non-interactive: approve global config.json changes without prompt.")
     p_act.add_argument("--dry-run", action="store_true")
 
     for cmd_name in ("status", "audit"):
@@ -1988,8 +1992,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.activate:
             act_plan = build_activate_plan(paths, project_dir)
             print(format_activate_preview(act_plan))
-            act_res = execute_activate(act_plan, approved=True)
-            print(f"Activated {len(act_res.enabled_plugins)} plugins in {paths.config_json_path}")
+            act_approved = args.yes or _prompt_yes(
+                "\nActivate matched plugins in ~/.gemini/config/config.json? [yes/N]: "
+            )
+            act_res = execute_activate(act_plan, approved=act_approved)
+            if not act_res.updated:
+                print("Plugin activation cancelled. Workspace manifests were preserved; config.json was not modified.")
+            else:
+                print(f"Activated {len(act_res.enabled_plugins)} plugins in {paths.config_json_path}")
         return 0
 
     if args.command == "activate":

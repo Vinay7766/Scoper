@@ -1,7 +1,9 @@
 import json
+from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "skills" / "agy-scoper" / "scripts"
@@ -1177,6 +1179,47 @@ class TestSubfolderManifestsAndActivate(unittest.TestCase):
             plan = agy_scoper.build_activate_plan(self.paths, proj)
             agy_scoper.execute_activate(plan, approved=True)
         self.assertEqual(self.paths.config_json_path.read_text(encoding="utf-8"), bad_cfg)
+
+    def test_scope_activate_separate_consent_matrix_and_missing_config_json(self) -> None:
+        for dname, desc in (("cf-dir", "Cloudflare Workers wrangler"), ("figma-plug", "Figma design")):
+            p = self.paths.config_plugins_dir / dname
+            p.mkdir()
+            (p / "plugin.json").write_text(json.dumps({"name": dname, "description": desc}), encoding="utf-8")
+        agy_scoper.save_scoper_config(self.paths, core_skills=[], core_plugins=[])
+
+        proj = self.root / "consent_proj"
+        (proj / "worker").mkdir(parents=True)
+        (proj / "worker" / "wrangler.toml").write_text('name = "w"\n', encoding="utf-8")
+        (proj / "README.md").write_text("Cloudflare Workers wrangler", encoding="utf-8")
+
+        # 1) Scope Declined + Activation Approved (not reached) -> neither executes
+        with mock.patch("builtins.input", side_effect=["no", "yes"]):
+            rc = agy_scoper.main(["scope", "--gemini-dir", str(self.gemini_dir), "--project", str(proj), "--activate"])
+        self.assertEqual(rc, 1)
+        self.assertFalse((proj / ".agents" / "skills.json").exists())
+        self.assertFalse(self.paths.config_json_path.exists())
+
+        # 2) Scope Declined + Activation Declined -> neither executes
+        with mock.patch("builtins.input", side_effect=["no", "no"]):
+            rc = agy_scoper.main(["scope", "--gemini-dir", str(self.gemini_dir), "--project", str(proj), "--activate"])
+        self.assertEqual(rc, 1)
+        self.assertFalse((proj / ".agents" / "skills.json").exists())
+        self.assertFalse(self.paths.config_json_path.exists())
+
+        # 3) Scope Approved + Activation Declined -> only workspace scope executes
+        with mock.patch("builtins.input", side_effect=["yes", "no"]):
+            rc = agy_scoper.main(["scope", "--gemini-dir", str(self.gemini_dir), "--project", str(proj), "--activate"])
+        self.assertEqual(rc, 0)
+        self.assertTrue((proj / ".agents" / "skills.json").is_file())
+        self.assertFalse(self.paths.config_json_path.exists())
+
+        # 4) Scope Approved + Activation Approved (with missing config.json) -> both execute
+        with mock.patch("builtins.input", side_effect=["yes", "yes"]):
+            rc = agy_scoper.main(["scope", "--gemini-dir", str(self.gemini_dir), "--project", str(proj), "--activate"])
+        self.assertEqual(rc, 0)
+        cfg = json.loads(self.paths.config_json_path.read_text(encoding="utf-8"))
+        self.assertTrue(cfg["plugins"]["cf-dir"]["enabled"])
+        self.assertFalse(cfg["plugins"]["figma-plug"]["enabled"])
 
 
 if __name__ == "__main__":
