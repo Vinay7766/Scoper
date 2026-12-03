@@ -836,6 +836,43 @@ class TestPartBAndPartC(unittest.TestCase):
             agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261202-192200")
         self.assertFalse((self.paths.config_skills_dir / "vendor-a").exists())
 
+    def test_b2_undo_preserves_post_migration_edits_to_config_scoper_and_skills(self) -> None:
+        vendor = self.paths.config_skills_dir / "vendor-c"
+        vendor.mkdir()
+        (vendor / "SKILL.md").write_text("---\nname: vendor-c\ndescription: VendorC\n---\n", encoding="utf-8")
+        plug = self.paths.config_plugins_dir / "plug-c"
+        plug.mkdir()
+        (plug / "plugin.json").write_text('{"name": "plug-c"}', encoding="utf-8")
+        self.paths.config_json_path.write_text(json.dumps({"plugins": {}}), encoding="utf-8")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261203-194000")
+        agy_scoper.execute_migration(plan, approved=True)
+
+        # User modifies config.json, scoper.json, AND re-creates/edits vendor-c after migration
+        user_cfg = json.dumps({"theme": "user-custom", "plugins": {"plug-c": {"enabled": True}}}, indent=2) + "\n"
+        self.paths.config_json_path.write_text(user_cfg, encoding="utf-8")
+        user_scoper = json.dumps({"core_skills": ["user-added"], "core_plugins": []}, indent=2) + "\n"
+        self.paths.scoper_config_path.write_text(user_scoper, encoding="utf-8")
+        (self.paths.config_skills_dir / "vendor-c").mkdir()
+        (self.paths.config_skills_dir / "vendor-c" / "SKILL.md").write_text("USER EDITED SKILL", encoding="utf-8")
+
+        undo_res = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261203-194000")
+        self.assertTrue(undo_res.restored)
+        self.assertEqual(self.paths.config_json_path.read_text(encoding="utf-8"), user_cfg)
+        self.assertEqual(self.paths.scoper_config_path.read_text(encoding="utf-8"), user_scoper)
+        self.assertEqual(
+            (self.paths.config_skills_dir / "vendor-c" / "SKILL.md").read_text(encoding="utf-8"),
+            "USER EDITED SKILL",
+        )
+        joined_warnings = "\n".join(undo_res.warnings)
+        self.assertIn("config.json", joined_warnings)
+        self.assertIn("scoper.json", joined_warnings)
+        self.assertIn("vendor-c", joined_warnings)
+
+        # Missing backup returns restored=False safely
+        missing = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-nonexistent")
+        self.assertFalse(missing.restored)
+
     def test_b3_backup_excludes_plugins_and_reads_legacy_backups(self) -> None:
         p = self.paths.config_plugins_dir / "big-plugin"
         p.mkdir()

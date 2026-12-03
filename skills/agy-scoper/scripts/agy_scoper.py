@@ -692,6 +692,11 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
         )
 
     checksums = _hash_tree(backup_config)
+    scoper_backup_sha256 = (
+        _sha256_file(plan.backup_dir / "scoper.json")
+        if scoper_existed and (plan.backup_dir / "scoper.json").is_file()
+        else ""
+    )
     duplicate_checksums = _hash_tree(backup_dups_dir)
     skill_sources = {s.dir_name: str(s.path.parent) for s in plan.classification.library_skills}
     manifest: Dict[str, object] = {
@@ -706,6 +711,7 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
         "disabled_plugins": [p.dir_name for p in plan.classification.library_plugins],
         "preexisting_library": [],
         "scoper_existed": scoper_existed,
+        "scoper_backup_sha256": scoper_backup_sha256,
         "checksums": checksums,
     }
     _atomic_write_text(plan.backup_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
@@ -737,6 +743,12 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
         manifest["status"] = "completed"
         manifest["moved_skills"] = moved_skills
         manifest["preexisting_library"] = preexisting_skills
+        manifest["post_config_json_sha256"] = (
+            _sha256_file(paths.config_json_path) if paths.config_json_path.is_file() else ""
+        )
+        manifest["post_scoper_json_sha256"] = (
+            _sha256_file(paths.scoper_config_path) if paths.scoper_config_path.is_file() else ""
+        )
         _atomic_write_text(plan.backup_dir / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
         return MigrationResult(
@@ -831,6 +843,9 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     duplicate_entries: List[Dict[str, str]] = []
     duplicate_checksums: Dict[str, str] = {}
     scoper_existed = False
+    scoper_backup_sha256 = ""
+    post_config_json_sha256 = ""
+    post_scoper_json_sha256 = ""
     checksums: Dict[str, str] = {}
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -838,6 +853,9 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         moved_plugins = list(manifest.get("moved_plugins", []))
         preexisting_library = list(manifest.get("preexisting_library", []))
         scoper_existed = bool(manifest.get("scoper_existed", False))
+        scoper_backup_sha256 = str(manifest.get("scoper_backup_sha256", ""))
+        post_config_json_sha256 = str(manifest.get("post_config_json_sha256", ""))
+        post_scoper_json_sha256 = str(manifest.get("post_scoper_json_sha256", ""))
         raw_sources = manifest.get("skill_sources")
         if isinstance(raw_sources, dict):
             skill_sources = {str(k): str(v) for k, v in raw_sources.items()}
@@ -863,6 +881,10 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
             backup_file = backup_dups_dir / Path(rel_posix)
             if not backup_file.is_file() or _sha256_file(backup_file) != expected_hash:
                 raise RuntimeError(f"Duplicate backup integrity check failed for {rel_posix}; live config untouched.")
+    backup_scoper_json = backup_dir / "scoper.json"
+    if scoper_existed and scoper_backup_sha256:
+        if not backup_scoper_json.is_file() or _sha256_file(backup_scoper_json) != scoper_backup_sha256:
+            raise RuntimeError("Backup integrity check failed for scoper.json; live config untouched.")
 
     warnings: List[str] = []
     restored_targets: List[Tuple[Path, str]] = []
@@ -885,11 +907,29 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
 
     backup_cfg_json = backup_config / "config.json"
     if backup_cfg_json.is_file():
-        shutil.copy2(backup_cfg_json, paths.config_json_path)
-        restored_targets.append((paths.config_json_path, "config.json"))
+        live_cfg_hash = _sha256_file(paths.config_json_path) if paths.config_json_path.is_file() else ""
+        bak_cfg_hash = _sha256_file(backup_cfg_json)
+        if (
+            post_config_json_sha256
+            and live_cfg_hash
+            and live_cfg_hash != post_config_json_sha256
+            and live_cfg_hash != bak_cfg_hash
+        ):
+            warnings.append("Skipped restoring config.json: live file was modified after migration.")
+        else:
+            shutil.copy2(backup_cfg_json, paths.config_json_path)
+            restored_targets.append((paths.config_json_path, "config.json"))
 
-    backup_scoper_json = backup_dir / "scoper.json"
-    if scoper_existed and backup_scoper_json.is_file():
+    live_scoper_hash = _sha256_file(paths.scoper_config_path) if paths.scoper_config_path.is_file() else ""
+    bak_scoper_hash = _sha256_file(backup_scoper_json) if backup_scoper_json.is_file() else ""
+    if (
+        post_scoper_json_sha256
+        and live_scoper_hash
+        and live_scoper_hash != post_scoper_json_sha256
+        and (not scoper_existed or live_scoper_hash != bak_scoper_hash)
+    ):
+        warnings.append("Skipped restoring scoper.json: live file was modified after migration.")
+    elif scoper_existed and backup_scoper_json.is_file():
         shutil.copy2(backup_scoper_json, paths.scoper_config_path)
     elif not scoper_existed and paths.scoper_config_path.exists():
         paths.scoper_config_path.unlink()
