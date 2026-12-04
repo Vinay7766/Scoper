@@ -1311,5 +1311,216 @@ class TestSubfolderManifestsAndActivate(unittest.TestCase):
         self.assertEqual(report_bad.global_plugin_count, 3)
 
 
+class TestLibraryUndoProtection(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_skill(self, root: Path, name: str, desc: str = "Skill desc", extra_files: dict[str, str] | None = None) -> Path:
+        d = root / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n", encoding="utf-8")
+        if extra_files:
+            for rel, content in extra_files.items():
+                f = d / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(content, encoding="utf-8")
+        return d
+
+    def _make_plugin(self, root: Path, name: str, desc: str = "Plugin desc", skill_desc: str = "Bundled") -> Path:
+        d = root / name
+        (d / "skills" / "sub-skill").mkdir(parents=True, exist_ok=True)
+        (d / "plugin.json").write_text(json.dumps({"name": name, "description": desc}), encoding="utf-8")
+        (d / "skills" / "sub-skill" / "SKILL.md").write_text(
+            f"---\nname: sub-skill\ndescription: {skill_desc}\n---\n",
+            encoding="utf-8",
+        )
+        return d
+
+    def test_1_and_2_migrated_skill_unchanged_removed_vs_edited_preserved(self) -> None:
+        self._make_skill(self.paths.config_skills_dir, "sk-clean", "Clean vendor", {"scripts/run.py": "print(1)\n"})
+        self._make_skill(self.paths.config_skills_dir, "sk-edited", "Edited vendor", {"scripts/run.py": "print(1)\n"})
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261204-000100")
+        agy_scoper.execute_migration(plan, approved=True)
+
+        # Edit sk-edited in library (nested file)
+        lib_edited = self.paths.library_skills_dir / "sk-edited"
+        (lib_edited / "scripts" / "run.py").write_text("print('user edit')\n", encoding="utf-8")
+
+        undo_res = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000100")
+        self.assertTrue(undo_res.restored)
+        # Unchanged skill removed from library and restored to global
+        self.assertFalse((self.paths.library_skills_dir / "sk-clean").exists())
+        self.assertTrue((self.paths.config_skills_dir / "sk-clean" / "SKILL.md").is_file())
+        # Edited skill preserved in library AND original restored to global
+        self.assertEqual((lib_edited / "scripts" / "run.py").read_text(encoding="utf-8"), "print('user edit')\n")
+        self.assertEqual(
+            (self.paths.config_skills_dir / "sk-edited" / "scripts" / "run.py").read_text(encoding="utf-8"),
+            "print(1)\n",
+        )
+        self.assertTrue(any("sk-edited" in w and str(lib_edited) in w for w in undo_res.warnings))
+
+    def test_3_and_4_migrated_plugin_unchanged_removed_vs_modified_preserved(self) -> None:
+        # Simulate a backup that recorded moved_plugins (e.g. legacy or plugin-move backup)
+        p_clean = self._make_plugin(self.paths.library_plugins_dir, "plug-clean")
+        p_mod = self._make_plugin(self.paths.library_plugins_dir, "plug-mod")
+        bdir = self.paths.backups_dir / "agy-scoper-20261204-000200"
+        (bdir / "config" / "plugins").mkdir(parents=True)
+        agy_scoper._copy_if_exists(p_clean, bdir / "config" / "plugins" / "plug-clean")
+        agy_scoper._copy_if_exists(p_mod, bdir / "config" / "plugins" / "plug-mod")
+
+        manifest = {
+            "schema_version": 2,
+            "library_hash_version": 1,
+            "timestamp": "20261204-000200",
+            "moved_skills": [],
+            "moved_plugins": ["plug-clean", "plug-mod"],
+            "post_library_skill_hashes": {},
+            "post_library_plugin_hashes": {
+                "plug-clean": agy_scoper._hash_dir_digest(p_clean),
+                "plug-mod": agy_scoper._hash_dir_digest(p_mod),
+            },
+            "checksums": agy_scoper._hash_tree(bdir / "config"),
+        }
+        (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        # Modify bundled skill inside plug-mod
+        (p_mod / "skills" / "sub-skill" / "SKILL.md").write_text("USER MODIFIED BUNDLED SKILL", encoding="utf-8")
+
+        undo_res = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000200")
+        self.assertTrue(undo_res.restored)
+        self.assertFalse(p_clean.exists())
+        self.assertTrue((self.paths.config_plugins_dir / "plug-clean" / "plugin.json").is_file())
+        self.assertEqual(
+            (p_mod / "skills" / "sub-skill" / "SKILL.md").read_text(encoding="utf-8"),
+            "USER MODIFIED BUNDLED SKILL",
+        )
+        self.assertTrue(any("plug-mod" in w and str(p_mod) in w for w in undo_res.warnings))
+
+    def test_5_and_6_preexisting_library_skill_unchanged_restored_vs_modified_preserved(self) -> None:
+        self._make_skill(self.paths.library_skills_dir, "pre-clean", "Original lib clean")
+        self._make_skill(self.paths.library_skills_dir, "pre-mod", "Original lib mod")
+        self._make_skill(self.paths.config_skills_dir, "pre-clean", "Global clean")
+        self._make_skill(self.paths.config_skills_dir, "pre-mod", "Global mod")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261204-000300")
+        agy_scoper.execute_migration(plan, approved=True)
+
+        # Modify pre-mod in library after migration
+        lib_mod = self.paths.library_skills_dir / "pre-mod"
+        (lib_mod / "SKILL.md").write_text("POST MIGRATION USER EDIT", encoding="utf-8")
+
+        undo_res = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000300")
+        self.assertTrue(undo_res.restored)
+        # Unchanged pre-clean restored to original library version
+        self.assertIn("Original lib clean", (self.paths.library_skills_dir / "pre-clean" / "SKILL.md").read_text(encoding="utf-8"))
+        # Modified pre-mod preserved in library AND original backup preserved intact
+        self.assertEqual((lib_mod / "SKILL.md").read_text(encoding="utf-8"), "POST MIGRATION USER EDIT")
+        pre_backup = plan.backup_dir / "library_preexisting" / "skills" / "pre-mod"
+        self.assertIn("Original lib mod", (pre_backup / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertTrue(any("pre-mod" in w and str(lib_mod) in w and str(pre_backup) in w for w in undo_res.warnings))
+
+    def test_7_preexisting_library_plugin_modified_preserved_with_backup(self) -> None:
+        p_live = self._make_plugin(self.paths.library_plugins_dir, "pre-plug", skill_desc="User edited plugin")
+        bdir = self.paths.backups_dir / "agy-scoper-20261204-000400"
+        pre_plug_bak = self._make_plugin(bdir / "library_preexisting" / "plugins", "pre-plug", skill_desc="Original lib plugin")
+        (bdir / "config" / "plugins").mkdir(parents=True)
+        self._make_plugin(bdir / "config" / "plugins", "pre-plug", skill_desc="Global plugin")
+
+        manifest = {
+            "schema_version": 2,
+            "library_hash_version": 1,
+            "timestamp": "20261204-000400",
+            "moved_skills": [],
+            "moved_plugins": ["pre-plug"],
+            "preexisting_library": [],
+            "preexisting_library_plugins": ["pre-plug"],
+            "post_library_skill_hashes": {},
+            "post_library_plugin_hashes": {"pre-plug": "0" * 64},
+            "checksums": agy_scoper._hash_tree(bdir / "config"),
+            "preexisting_library_checksums": agy_scoper._hash_tree(bdir / "library_preexisting"),
+        }
+        (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        undo_res = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000400")
+        self.assertTrue(undo_res.restored)
+        self.assertIn("User edited plugin", (p_live / "skills" / "sub-skill" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("Original lib plugin", (pre_plug_bak / "skills" / "sub-skill" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertTrue(any("pre-plug" in w and str(p_live) in w and str(pre_plug_bak) in w for w in undo_res.warnings))
+
+    def test_8_and_9_multiple_conflicts_and_repeated_undo_idempotent(self) -> None:
+        self._make_skill(self.paths.config_skills_dir, "s1", "Skill 1")
+        self._make_skill(self.paths.config_skills_dir, "s2", "Skill 2")
+        self._make_skill(self.paths.library_skills_dir, "s2", "Original lib s2")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261204-000500")
+        agy_scoper.execute_migration(plan, approved=True)
+
+        (self.paths.library_skills_dir / "s1" / "SKILL.md").write_text("EDIT S1", encoding="utf-8")
+        (self.paths.library_skills_dir / "s2" / "SKILL.md").write_text("EDIT S2", encoding="utf-8")
+
+        undo1 = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000500")
+        self.assertTrue(undo1.restored)
+        self.assertTrue(any("s1" in w for w in undo1.warnings))
+        self.assertTrue(any("s2" in w for w in undo1.warnings))
+        self.assertEqual((self.paths.library_skills_dir / "s1" / "SKILL.md").read_text(encoding="utf-8"), "EDIT S1")
+        self.assertEqual((self.paths.library_skills_dir / "s2" / "SKILL.md").read_text(encoding="utf-8"), "EDIT S2")
+
+        # Repeated undo remains safe and preserves both edits
+        undo2 = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000500")
+        self.assertTrue(undo2.restored)
+        self.assertEqual((self.paths.library_skills_dir / "s1" / "SKILL.md").read_text(encoding="utf-8"), "EDIT S1")
+        self.assertEqual((self.paths.library_skills_dir / "s2" / "SKILL.md").read_text(encoding="utf-8"), "EDIT S2")
+
+    def test_10_missing_or_corrupted_hash_never_deletes_user_data(self) -> None:
+        self._make_skill(self.paths.config_skills_dir, "sk-nohash", "Skill nohash")
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261204-000600")
+        agy_scoper.execute_migration(plan, approved=True)
+
+        # Remove recorded hash from manifest.json (simulating missing/corrupted hash metadata)
+        mpath = plan.backup_dir / "manifest.json"
+        mdata = json.loads(mpath.read_text(encoding="utf-8"))
+        mdata["post_library_skill_hashes"] = {}
+        mpath.write_text(json.dumps(mdata, indent=2), encoding="utf-8")
+
+        undo_res = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000600")
+        self.assertTrue(undo_res.restored)
+        # Never silently delete user data when v2 hash is missing
+        self.assertTrue((self.paths.library_skills_dir / "sk-nohash" / "SKILL.md").is_file())
+        self.assertTrue(any("sk-nohash" in w for w in undo_res.warnings))
+
+    def test_11_legacy_backup_without_new_hash_fields_safe_and_compatible(self) -> None:
+        # Legacy backup (no schema_version, no post_library_skill_hashes)
+        bdir = self.paths.backups_dir / "agy-scoper-20261204-000700"
+        self._make_skill(bdir / "config" / "skills", "leg-clean", "Legacy clean")
+        self._make_skill(bdir / "config" / "skills", "leg-mod", "Legacy mod")
+        self._make_skill(self.paths.library_skills_dir, "leg-clean", "Legacy clean")
+        self._make_skill(self.paths.library_skills_dir, "leg-mod", "User edited legacy mod")
+
+        manifest = {
+            "timestamp": "20261204-000700",
+            "moved_skills": ["leg-clean", "leg-mod"],
+            "moved_plugins": [],
+        }
+        (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        undo_res = agy_scoper.execute_undo(self.paths, backup_name="agy-scoper-20261204-000700")
+        self.assertTrue(undo_res.restored)
+        # Unmodified legacy skill removed cleanly; modified legacy skill preserved conservatively
+        self.assertFalse((self.paths.library_skills_dir / "leg-clean").exists())
+        self.assertTrue((self.paths.library_skills_dir / "leg-mod" / "SKILL.md").is_file())
+        self.assertTrue(any("leg-mod" in w for w in undo_res.warnings))
+
+
 if __name__ == "__main__":
     unittest.main()

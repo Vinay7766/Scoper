@@ -397,6 +397,33 @@ def _hash_tree(root: Path) -> Dict[str, str]:
     return hashes
 
 
+def _hash_dir_digest(root: Path) -> str:
+    """Compute a deterministic SHA-256 digest of a directory's structure, symlinks, and contents."""
+    if not root.is_dir():
+        return ""
+    digest = hashlib.sha256()
+    records: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        cur = Path(dirpath)
+        for dname in sorted(dirnames):
+            full = cur / dname
+            rel = full.relative_to(root).as_posix()
+            if full.is_symlink():
+                records.append(f"L:{rel}->{os.readlink(full)}")
+            else:
+                records.append(f"D:{rel}")
+        for fname in sorted(filenames):
+            full = cur / fname
+            rel = full.relative_to(root).as_posix()
+            if full.is_symlink():
+                records.append(f"L:{rel}->{os.readlink(full)}")
+            elif full.is_file():
+                records.append(f"F:{rel}:{_sha256_file(full)}")
+    for rec in sorted(records):
+        digest.update((rec + "\n").encode("utf-8"))
+    return digest.hexdigest()
+
+
 def save_scoper_config(
     paths: ScoperPaths,
     core_skills: Sequence[str],
@@ -699,8 +726,10 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
     )
     duplicate_checksums = _hash_tree(backup_dups_dir)
     skill_sources = {s.dir_name: str(s.path.parent) for s in plan.classification.library_skills}
+    post_library_skill_hashes = {s.dir_name: _hash_dir_digest(s.path) for s in plan.classification.library_skills}
     manifest: Dict[str, object] = {
         "schema_version": 2,
+        "library_hash_version": 1,
         "timestamp": plan.timestamp,
         "status": "in_progress",
         "moved_skills": [s.dir_name for s in plan.classification.library_skills],
@@ -710,6 +739,9 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
         "moved_plugins": [],
         "disabled_plugins": [p.dir_name for p in plan.classification.library_plugins],
         "preexisting_library": [],
+        "preexisting_library_plugins": [],
+        "post_library_skill_hashes": post_library_skill_hashes,
+        "post_library_plugin_hashes": {},
         "scoper_existed": scoper_existed,
         "scoper_backup_sha256": scoper_backup_sha256,
         "checksums": checksums,
@@ -743,6 +775,7 @@ def execute_migration(plan: MigrationPlan, approved: bool = False) -> MigrationR
         manifest["status"] = "completed"
         manifest["moved_skills"] = moved_skills
         manifest["preexisting_library"] = preexisting_skills
+        manifest["preexisting_library_checksums"] = _hash_tree(plan.backup_dir / "library_preexisting")
         manifest["post_config_json_sha256"] = (
             _sha256_file(paths.config_json_path) if paths.config_json_path.is_file() else ""
         )
@@ -828,8 +861,79 @@ def _restore_dir_from_backup(
     return restored
 
 
+def _is_valid_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value.lower())
+
+
+def _undo_library_item(
+    kind: str,
+    name: str,
+    target_dir: Path,
+    expected_post_hash: Optional[str],
+    pre_backup_src: Optional[Path],
+    legacy_backup_copy: Optional[Path],
+    has_v2_hash_schema: bool,
+    warnings: List[str],
+) -> None:
+    """Safely remove or restore a library skill/plugin without destroying post-migration user edits."""
+    pre_exists = pre_backup_src is not None and pre_backup_src.is_dir()
+
+    if not target_dir.exists():
+        if pre_exists:
+            shutil.copytree(pre_backup_src, target_dir)  # type: ignore[arg-type]
+        return
+
+    if pre_exists and _hash_dir_digest(target_dir) == _hash_dir_digest(pre_backup_src):  # type: ignore[arg-type]
+        return  # Already restored to pre-existing backup (idempotent)
+
+    current_hash = _hash_dir_digest(target_dir)
+    if expected_post_hash is not None:
+        if not _is_valid_sha256_hex(expected_post_hash):
+            if pre_exists:
+                warnings.append(
+                    f"Preserved library {kind} '{name}' at {target_dir} (invalid recorded hash); "
+                    f"original backup remains at {pre_backup_src}."
+                )
+            else:
+                warnings.append(
+                    f"Preserved library {kind} '{name}' at {target_dir}: invalid recorded post-migration hash."
+                )
+            return
+        if current_hash == expected_post_hash:
+            _rmtree_force(target_dir)
+            if pre_exists:
+                shutil.copytree(pre_backup_src, target_dir)  # type: ignore[arg-type]
+            return
+        if pre_exists:
+            warnings.append(
+                f"Preserved modified library {kind} '{name}' at {target_dir}; "
+                f"original pre-migration backup remains at {pre_backup_src}."
+            )
+        else:
+            warnings.append(
+                f"Preserved modified library {kind} '{name}' at {target_dir} (edited after migration)."
+            )
+        return
+
+    # No expected_post_hash recorded for this item
+    if not has_v2_hash_schema and not pre_exists and legacy_backup_copy is not None and legacy_backup_copy.is_dir():
+        if current_hash == _hash_dir_digest(legacy_backup_copy):
+            _rmtree_force(target_dir)
+            return
+
+    if pre_exists:
+        warnings.append(
+            f"Preserved library {kind} '{name}' at {target_dir} (cannot verify unmodified state); "
+            f"original backup remains at {pre_backup_src}."
+        )
+    else:
+        warnings.append(
+            f"Preserved library {kind} '{name}' at {target_dir} (missing post-migration hash or modified)."
+        )
+
+
 def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoResult:
-    """Verify backup integrity first, then restore config, scoper.json, and preexisting library items."""
+    """Verify backup integrity first, then restore config, scoper.json, and library items safely."""
     backup_dir = _find_backup_dir(paths.backups_dir, backup_name)
     if backup_dir is None:
         return UndoResult(restored=False, backup_dir=None, restored_skills=[], restored_plugins=[])
@@ -839,23 +943,35 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     moved_skills: List[str] = []
     moved_plugins: List[str] = []
     preexisting_library: List[str] = []
+    preexisting_library_plugins: List[str] = []
     skill_sources: Dict[str, str] = {}
     duplicate_entries: List[Dict[str, str]] = []
     duplicate_checksums: Dict[str, str] = {}
+    post_lib_skill_hashes: Dict[str, str] = {}
+    post_lib_plugin_hashes: Dict[str, str] = {}
+    preexisting_checksums: Dict[str, str] = {}
+    has_v2_hash_schema = False
     scoper_existed = False
     scoper_backup_sha256 = ""
     post_config_json_sha256 = ""
     post_scoper_json_sha256 = ""
     checksums: Dict[str, str] = {}
     if manifest_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Backup manifest {manifest_path} is malformed JSON; live files untouched.") from exc
+        if not isinstance(manifest, dict):
+            raise RuntimeError(f"Backup manifest {manifest_path} must be a JSON object; live files untouched.")
         moved_skills = list(manifest.get("moved_skills", []))
         moved_plugins = list(manifest.get("moved_plugins", []))
         preexisting_library = list(manifest.get("preexisting_library", []))
+        preexisting_library_plugins = list(manifest.get("preexisting_library_plugins", []))
         scoper_existed = bool(manifest.get("scoper_existed", False))
         scoper_backup_sha256 = str(manifest.get("scoper_backup_sha256", ""))
         post_config_json_sha256 = str(manifest.get("post_config_json_sha256", ""))
         post_scoper_json_sha256 = str(manifest.get("post_scoper_json_sha256", ""))
+        has_v2_hash_schema = "library_hash_version" in manifest or "post_library_skill_hashes" in manifest
         raw_sources = manifest.get("skill_sources")
         if isinstance(raw_sources, dict):
             skill_sources = {str(k): str(v) for k, v in raw_sources.items()}
@@ -865,6 +981,15 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
         raw_dup_cs = manifest.get("duplicate_checksums")
         if isinstance(raw_dup_cs, dict):
             duplicate_checksums = {str(k): str(v) for k, v in raw_dup_cs.items()}
+        raw_skill_hashes = manifest.get("post_library_skill_hashes")
+        if isinstance(raw_skill_hashes, dict):
+            post_lib_skill_hashes = {str(k): str(v) for k, v in raw_skill_hashes.items()}
+        raw_plugin_hashes = manifest.get("post_library_plugin_hashes")
+        if isinstance(raw_plugin_hashes, dict):
+            post_lib_plugin_hashes = {str(k): str(v) for k, v in raw_plugin_hashes.items()}
+        raw_pre_cs = manifest.get("preexisting_library_checksums")
+        if isinstance(raw_pre_cs, dict):
+            preexisting_checksums = {str(k): str(v) for k, v in raw_pre_cs.items()}
         raw_checksums = manifest.get("checksums")
         if isinstance(raw_checksums, dict):
             checksums = {str(k): str(v) for k, v in raw_checksums.items()}
@@ -881,6 +1006,12 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
             backup_file = backup_dups_dir / Path(rel_posix)
             if not backup_file.is_file() or _sha256_file(backup_file) != expected_hash:
                 raise RuntimeError(f"Duplicate backup integrity check failed for {rel_posix}; live config untouched.")
+    if preexisting_checksums:
+        backup_pre_dir = backup_dir / "library_preexisting"
+        for rel_posix, expected_hash in preexisting_checksums.items():
+            backup_file = backup_pre_dir / Path(rel_posix)
+            if not backup_file.is_file() or _sha256_file(backup_file) != expected_hash:
+                raise RuntimeError(f"Pre-existing library backup integrity check failed for {rel_posix}; live files untouched.")
     backup_scoper_json = backup_dir / "scoper.json"
     if scoper_existed and scoper_backup_sha256:
         if not backup_scoper_json.is_file() or _sha256_file(backup_scoper_json) != scoper_backup_sha256:
@@ -934,24 +1065,34 @@ def execute_undo(paths: ScoperPaths, backup_name: Optional[str] = None) -> UndoR
     elif not scoper_existed and paths.scoper_config_path.exists():
         paths.scoper_config_path.unlink()
 
-    for name in moved_skills:
-        target = paths.library_skills_dir / name
-        if target.exists():
-            _rmtree_force(target)
-    for name in moved_plugins:
-        target = paths.library_plugins_dir / name
-        if target.exists():
-            _rmtree_force(target)
-
-    # B1: Restore any pre-existing library skills that were overwritten during migration
     pre_skills_dir = backup_dir / "library_preexisting" / "skills"
-    for name in preexisting_library:
-        src = pre_skills_dir / name
-        if src.is_dir():
-            dst = paths.library_skills_dir / name
-            if dst.exists():
-                _rmtree_force(dst)
-            shutil.copytree(src, dst)
+    pre_plugins_dir = backup_dir / "library_preexisting" / "plugins"
+    pre_skill_set = set(preexisting_library)
+    pre_plugin_set = set(preexisting_library_plugins)
+
+    for name in sorted(set(moved_skills) | pre_skill_set):
+        _undo_library_item(
+            kind="skill",
+            name=name,
+            target_dir=paths.library_skills_dir / name,
+            expected_post_hash=post_lib_skill_hashes.get(name),
+            pre_backup_src=(pre_skills_dir / name) if name in pre_skill_set else None,
+            legacy_backup_copy=backup_config / "skills" / name,
+            has_v2_hash_schema=has_v2_hash_schema,
+            warnings=warnings,
+        )
+
+    for name in sorted(set(moved_plugins) | pre_plugin_set):
+        _undo_library_item(
+            kind="plugin",
+            name=name,
+            target_dir=paths.library_plugins_dir / name,
+            expected_post_hash=post_lib_plugin_hashes.get(name),
+            pre_backup_src=(pre_plugins_dir / name) if name in pre_plugin_set else None,
+            legacy_backup_copy=backup_config / "plugins" / name,
+            has_v2_hash_schema=has_v2_hash_schema,
+            warnings=warnings,
+        )
 
     # B2: Verify checksums of ONLY the files that undo actually restored
     verified = False
