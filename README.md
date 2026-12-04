@@ -89,7 +89,7 @@ python skills/agy-scoper/scripts/agy_scoper.py scope --project /path/to/repo --d
 # Write .agents/skills.json, .agents/plugins.json, and .agents/agy-scoper.json
 python skills/agy-scoper/scripts/agy_scoper.py scope --project /path/to/repo
 ```
-*(Pass `--expand-home` to write absolute paths instead of `~/...` if your environment does not expand `~/` in `.agents/` configs.)*
+*(On Windows, `scope` writes absolute paths by default because Antigravity `1.5.11` on Windows does not expand `~/`; on Linux/macOS it writes `~/` paths unless `--expand-home` is passed.)*
 
 ---
 
@@ -134,18 +134,24 @@ Evaluated on a synthetic 20-skill / 6-plugin fixture (`python tests/eval_scope.p
 - **Budget Estimates:** `status` / `audit` estimates character/token load from skill/plugin metadata (configurable via `"budget_chars"` in `~/.gemini/scoper.json`); actual prompt size and eviction depend on Antigravity.
 
 <details>
-<summary><strong>Compatibility Assumptions (TODO: verify against a live Antigravity install)</strong></summary>
+<summary><strong>Live Antigravity Compatibility (Verified on Windows, Antigravity 1.5.11)</strong></summary>
 
-1. `config.json` keys plugins by directory name (as a safeguard, `agy-scoper` writes both the directory name and `plugin.json` `name` when they differ).
-2. `~/` is expanded in `.agents/skills.json` and `.agents/plugins.json` `path` entries (pass `--expand-home` to write absolute paths instead).
-3. `include_only` filters discovered items by directory name one level deep.
-4. Unknown keys (such as `"_managed_by": "agy-scoper"`) in `entries` objects are ignored by Antigravity.
+Verified against `agy.exe` `1.5.11` on Windows 11 using isolated disposable workspaces and an isolated `USERPROFILE` profile:
 
-**Manual Verification Checklist:**
-- [ ] Disable a plugin in `config.json` and confirm Antigravity unloads its tools.
-- [ ] Add a `"~/"`-prefixed `path` in `.agents/skills.json` and confirm Antigravity loads those skills in a new conversation.
-- [ ] Confirm `include_only` loads only the listed skills.
-- [ ] Confirm `"_managed_by": "agy-scoper"` does not cause a schema error in `.agents/skills.json`.
+1. **`config.json` plugin toggling:** Antigravity reads `plugins.<name>.enabled` in `~/.gemini/config/config.json`. Setting `"enabled": true` loads the plugin's skills; setting `"enabled": false` unloads them. Existing metadata (`installedFrom`, `installProvenance`, `sidecars`, `userSettings`) is preserved.
+2. **`.agents/skills.json` `path` entries:** Absolute Windows paths (including paths with spaces) and relative paths (`../...`) load cleanly. `~/`-prefixed paths are **not** expanded by Antigravity `1.5.11` on Windows, so `agy-scoper` writes absolute paths by default on Windows (`--expand-home` forces absolute paths on Linux/macOS).
+3. **`include_only` & discovery depth:** Filters discovered skills by directory name one level deep (`nested_group/<skill>` is not loaded).
+4. **`_managed_by` metadata key:** `"_managed_by": "agy-scoper"` in `entries` objects is tolerated without schema errors.
+
+**Remaining Unverified / Platform Notes:**
+- Live Antigravity runtimes on Linux and macOS have not been directly tested (existing `~/` defaults on POSIX are preserved).
+- `.agents/plugins.json` mounting of plugins moved to `~/.gemini/library/plugins` has not been live-tested in `agy.exe` (`activate` toggles installed plugins in `~/.gemini/config/plugins` via `config.json`).
+
+**Verification Checklist (Antigravity `1.5.11` on Windows):**
+- [x] Disable/enable a plugin in `config.json` via `activate` and confirm Antigravity unloads/loads its skills.
+- [x] Test `"~/"`-prefixed vs. absolute/relative `path` in `.agents/skills.json` (`~/` not expanded on Windows; default switched to absolute paths on Windows and re-verified live).
+- [x] Confirm `include_only` loads only the listed skills (1-level deep).
+- [x] Confirm `"_managed_by": "agy-scoper"` does not cause a schema error in `.agents/skills.json`.
 
 </details>
 
