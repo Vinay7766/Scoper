@@ -283,9 +283,11 @@ class TestDynamicFingerprintAndBM25Scoper(unittest.TestCase):
         self.assertTrue(applied.written)
         skills_json = json.loads((proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
         plugins_json = json.loads((proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
-        self.assertEqual(skills_json["entries"][0]["path"], "~/.gemini/library/skills")
+        expected_skills = str(self.paths.library_skills_dir.resolve()) if sys.platform.startswith("win") else "~/.gemini/library/skills"
+        expected_plugins = str(self.paths.library_plugins_dir.resolve()) if sys.platform.startswith("win") else "~/.gemini/library/plugins"
+        self.assertEqual(skills_json["entries"][0]["path"], expected_skills)
         self.assertIn("stripe-billing", skills_json["entries"][0]["include_only"])
-        self.assertEqual(plugins_json["entries"][0]["path"], "~/.gemini/library/plugins")
+        self.assertEqual(plugins_json["entries"][0]["path"], expected_plugins)
         self.assertIn("payments-pack", plugins_json["entries"][0]["include_only"])
 
     def test_disabled_config_plugin_skills_added_to_skills_json_and_mcp_noted(self) -> None:
@@ -323,7 +325,12 @@ class TestDynamicFingerprintAndBM25Scoper(unittest.TestCase):
         plugins_json = json.loads((proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
 
         skill_paths = [e["path"] for e in skills_json["entries"]]
-        self.assertIn("~/.gemini/config/plugins/cloud-kit/skills", skill_paths)
+        expected_plugin_skills = (
+            str((disabled_plugin / "skills").resolve())
+            if sys.platform.startswith("win")
+            else "~/.gemini/config/plugins/cloud-kit/skills"
+        )
+        self.assertIn(expected_plugin_skills, skill_paths)
         # Disabled config plugin must NOT be placed in .agents/plugins.json under library/plugins
         plugin_includes = [
             name for e in plugins_json["entries"] for name in e.get("include_only", [])
@@ -640,15 +647,16 @@ class TestPartABugFixes(unittest.TestCase):
         self.assertTrue(any(p.name.startswith("skills.json.") and p.name.endswith(".bak") for p in backup_dir.iterdir()))
 
         # Custom entry preserved alongside managed entry
+        expected_lib_skills = str(self.paths.library_skills_dir.resolve()) if sys.platform.startswith("win") else "~/.gemini/library/skills"
         data1 = json.loads(skills_json_path.read_text(encoding="utf-8"))
         paths1 = [e["path"] for e in data1["entries"]]
         self.assertIn("./my-skills", paths1)
-        self.assertIn("~/.gemini/library/skills", paths1)
+        self.assertIn(expected_lib_skills, paths1)
 
         # Re-running scope replaces only managed entries with no duplicates
         agy_scoper.apply_scope_plan(plan, approved=True)
         data2 = json.loads(skills_json_path.read_text(encoding="utf-8"))
-        self.assertEqual([e["path"] for e in data2["entries"]].count("~/.gemini/library/skills"), 1)
+        self.assertEqual([e["path"] for e in data2["entries"]].count(expected_lib_skills), 1)
         self.assertIn("./my-skills", [e["path"] for e in data2["entries"]])
 
         # Malformed JSON aborts without modification
@@ -1520,6 +1528,164 @@ class TestLibraryUndoProtection(unittest.TestCase):
         self.assertFalse((self.paths.library_skills_dir / "leg-clean").exists())
         self.assertTrue((self.paths.library_skills_dir / "leg-mod" / "SKILL.md").is_file())
         self.assertTrue(any("leg-mod" in w for w in undo_res.warnings))
+
+
+class TestWindowsPathSerialization(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+        s = self.paths.library_skills_dir / "py-helper"
+        s.mkdir()
+        (s / "SKILL.md").write_text("---\nname: py-helper\ndescription: Python pyproject helper.\n---\n", encoding="utf-8")
+        s2 = self.paths.library_skills_dir / "rust-helper"
+        s2.mkdir()
+        (s2 / "SKILL.md").write_text("---\nname: rust-helper\ndescription: Rust cargo helper.\n---\n", encoding="utf-8")
+
+        p = self.paths.library_plugins_dir / "py-pack"
+        p.mkdir()
+        (p / "plugin.json").write_text(json.dumps({"name": "py-pack", "description": "Python pyproject pack"}), encoding="utf-8")
+        p2 = self.paths.library_plugins_dir / "rust-pack"
+        p2.mkdir()
+        (p2 / "plugin.json").write_text(json.dumps({"name": "rust-pack", "description": "Rust cargo pack"}), encoding="utf-8")
+
+        self.proj = self.root / "my_py_proj"
+        self.proj.mkdir()
+        (self.proj / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+        (self.proj / "app.py").write_text("print('python')\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_1_windows_default_path_serialization_produces_absolute_path(self) -> None:
+        with unittest.mock.patch.object(agy_scoper, "_is_windows", return_value=True):
+            plan = agy_scoper.build_scope_plan(self.paths, self.proj)
+            res = agy_scoper.apply_scope_plan(plan, approved=True)
+            self.assertTrue(res.written)
+            skills_data = json.loads((self.proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+            plugins_data = json.loads((self.proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
+            skill_path = skills_data["entries"][0]["path"]
+            plugin_path = plugins_data["entries"][0]["path"]
+            self.assertFalse(skill_path.startswith("~"))
+            self.assertFalse(plugin_path.startswith("~"))
+            self.assertEqual(skill_path, str(self.paths.library_skills_dir.resolve()))
+            self.assertEqual(plugin_path, str(self.paths.library_plugins_dir.resolve()))
+
+    def test_2_windows_home_relative_input_resolved_correctly(self) -> None:
+        self.assertEqual(
+            agy_scoper._resolve_gemini_subpath("~/.gemini/library/skills", self.paths, expand_home=True),
+            str(self.paths.library_skills_dir.resolve()),
+        )
+        self.assertEqual(
+            agy_scoper._resolve_gemini_subpath("~\\.gemini\\library\\skills", self.paths, expand_home=True),
+            str(self.paths.library_skills_dir.resolve()),
+        )
+        custom = agy_scoper._resolve_gemini_subpath("~/custom dir//skills", self.paths, expand_home=True)
+        self.assertFalse(custom.startswith("~"))
+        self.assertTrue(Path(custom).is_absolute())
+        self.assertNotIn("\\\\", custom)
+
+        with unittest.mock.patch.object(Path, "expanduser", return_value=Path("~/unresolvable/skills")):
+            with self.assertRaises(ValueError):
+                agy_scoper._resolve_gemini_subpath("~/unresolvable/skills", self.paths, expand_home=True)
+
+    def test_3_paths_containing_spaces_work(self) -> None:
+        spaced_gemini = self.root / "My User Dir" / ".gemini"
+        spaced_paths = agy_scoper.ScoperPaths.from_gemini_dir(spaced_gemini)
+        spaced_paths.library_skills_dir.mkdir(parents=True)
+        spaced_paths.config_plugins_dir.mkdir(parents=True)
+        sk = spaced_paths.library_skills_dir / "py-helper"
+        sk.mkdir()
+        (sk / "SKILL.md").write_text("---\nname: py-helper\ndescription: Python pyproject helper.\n---\n", encoding="utf-8")
+        sk2 = spaced_paths.library_skills_dir / "rust-helper"
+        sk2.mkdir()
+        (sk2 / "SKILL.md").write_text("---\nname: rust-helper\ndescription: Rust cargo helper.\n---\n", encoding="utf-8")
+
+        with unittest.mock.patch.object(agy_scoper, "_is_windows", return_value=True):
+            plan = agy_scoper.build_scope_plan(spaced_paths, self.proj)
+            agy_scoper.apply_scope_plan(plan, approved=True)
+            data = json.loads((self.proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+            resolved_path = data["entries"][0]["path"]
+            self.assertIn("My User Dir", resolved_path)
+            self.assertEqual(resolved_path, str(spaced_paths.library_skills_dir.resolve()))
+            self.assertTrue(Path(resolved_path).is_dir())
+
+    def test_4_existing_expand_home_flag_compatible(self) -> None:
+        rc = agy_scoper.main([
+            "scope",
+            "--gemini-dir", str(self.gemini_dir),
+            "--project", str(self.proj),
+            "--yes",
+            "--expand-home",
+        ])
+        self.assertEqual(rc, 0)
+        data = json.loads((self.proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["entries"][0]["path"], str(self.paths.library_skills_dir.resolve()))
+
+    def test_5_relative_paths_preserved_when_explicitly_requested(self) -> None:
+        self.assertEqual(
+            agy_scoper._resolve_gemini_subpath("../disposable_skills", self.paths, expand_home=True),
+            "../disposable_skills",
+        )
+        self.assertEqual(
+            agy_scoper._resolve_gemini_subpath("./my-skills", self.paths, expand_home=True),
+            "./my-skills",
+        )
+        plan = agy_scoper.build_scope_plan(self.paths, self.proj)
+        agy_scoper.apply_scope_plan(plan, approved=True, expand_home=False)
+        data = json.loads((self.proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+        self.assertEqual(data["entries"][0]["path"], "~/.gemini/library/skills")
+
+    def test_6_linux_macos_behavior_unchanged(self) -> None:
+        for plat in ("linux", "darwin"):
+            with unittest.mock.patch.object(agy_scoper, "_is_windows", return_value=False):
+                with unittest.mock.patch.object(sys, "platform", plat):
+                    plan = agy_scoper.build_scope_plan(self.paths, self.proj)
+                    agy_scoper.apply_scope_plan(plan, approved=True)
+                    skills_data = json.loads((self.proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+                    plugins_data = json.loads((self.proj / ".agents" / "plugins.json").read_text(encoding="utf-8"))
+                    self.assertEqual(skills_data["entries"][0]["path"], "~/.gemini/library/skills")
+                    self.assertEqual(plugins_data["entries"][0]["path"], "~/.gemini/library/plugins")
+
+                    agy_scoper.apply_scope_plan(plan, approved=True, expand_home=True)
+                    skills_exp = json.loads((self.proj / ".agents" / "skills.json").read_text(encoding="utf-8"))
+                    self.assertEqual(skills_exp["entries"][0]["path"], str(self.paths.library_skills_dir.resolve()))
+
+    def test_7_generated_json_valid_and_clean_separators(self) -> None:
+        with unittest.mock.patch.object(agy_scoper, "_is_windows", return_value=True):
+            plan = agy_scoper.build_scope_plan(self.paths, self.proj)
+            agy_scoper.apply_scope_plan(plan, approved=True)
+            for fname in ("skills.json", "plugins.json"):
+                raw = (self.proj / ".agents" / fname).read_text(encoding="utf-8")
+                parsed = json.loads(raw)
+                self.assertIn("entries", parsed)
+                for entry in parsed["entries"]:
+                    self.assertEqual(entry.get("_managed_by"), "agy-scoper")
+                    self.assertNotIn("//", entry["path"])
+                    self.assertNotIn("\\\\", entry["path"])
+
+    def test_8_repeated_scope_operations_no_duplicate_entries(self) -> None:
+        agents_dir = self.proj / ".agents"
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        (agents_dir / "skills.json").write_text(
+            json.dumps({"entries": [{"path": "./custom-skills"}]}),
+            encoding="utf-8",
+        )
+        with unittest.mock.patch.object(agy_scoper, "_is_windows", return_value=True):
+            plan = agy_scoper.build_scope_plan(self.paths, self.proj)
+            agy_scoper.apply_scope_plan(plan, approved=True)
+            agy_scoper.apply_scope_plan(plan, approved=True)
+            data = json.loads((agents_dir / "skills.json").read_text(encoding="utf-8"))
+            paths = [e["path"] for e in data["entries"]]
+            self.assertIn("./custom-skills", paths)
+            self.assertEqual(paths.count(str(self.paths.library_skills_dir.resolve())), 1)
+            self.assertEqual(len(paths), 2)
 
 
 if __name__ == "__main__":

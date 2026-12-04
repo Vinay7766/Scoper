@@ -1581,19 +1581,53 @@ def format_scope_preview(plan: ScopePlan) -> str:
     return "\n".join(lines)
 
 
-def _resolve_gemini_subpath(tilde_path: str, paths: Optional[ScoperPaths], expand_home: bool) -> str:
-    if not expand_home or not tilde_path.startswith("~/.gemini/"):
-        return tilde_path
-    base = paths.gemini_dir if paths is not None else (Path.home() / ".gemini").resolve()
-    rel = tilde_path[len("~/.gemini/"):]
-    return str((base / rel).resolve())
+def _is_windows() -> bool:
+    """Return True when running on Windows."""
+    return sys.platform.startswith("win") or os.name == "nt"
+
+
+def _default_expand_home() -> bool:
+    """Default to absolute paths on Windows where Antigravity does not expand `~/`."""
+    return _is_windows()
+
+
+def _resolve_gemini_subpath(
+    tilde_path: str,
+    paths: Optional[ScoperPaths],
+    expand_home: Optional[bool] = None,
+) -> str:
+    """Resolve `~/.gemini/...` or `~/...` paths when `expand_home` is enabled.
+
+    Preserves explicit relative paths (`./...`, `../...`) as-is, normalizes
+    absolute paths, and raises ValueError if a tilde path cannot be resolved.
+    """
+    should_expand = _default_expand_home() if expand_home is None else bool(expand_home)
+    is_tilde = tilde_path == "~" or tilde_path.startswith("~/") or tilde_path.startswith("~\\")
+    if is_tilde:
+        if not should_expand:
+            return tilde_path
+        suffix = tilde_path[1:].lstrip("/\\")
+        parts = [part for part in re.split(r"[/\\]+", suffix) if part]
+        if parts and parts[0] == ".gemini":
+            base = paths.gemini_dir.resolve() if paths is not None else (Path.home() / ".gemini").resolve()
+            target = base.joinpath(*parts[1:]) if len(parts) > 1 else base
+            return str(target.resolve())
+        home_expanded = Path("~").expanduser()
+        if str(home_expanded).startswith("~") or not home_expanded.is_absolute():
+            raise ValueError(f"Cannot resolve home-relative path: {tilde_path}")
+        target = home_expanded.resolve().joinpath(*parts) if parts else home_expanded.resolve()
+        return str(target.resolve())
+
+    if Path(tilde_path).is_absolute():
+        return os.path.normpath(tilde_path)
+    return tilde_path
 
 
 def _build_skills_entries(
     recommended_skills: Sequence[str],
     disabled_plugin_skill_paths: Sequence[str],
     paths: Optional[ScoperPaths] = None,
-    expand_home: bool = False,
+    expand_home: Optional[bool] = None,
 ) -> List[Dict[str, object]]:
     entries: List[Dict[str, object]] = []
     if recommended_skills:
@@ -1618,7 +1652,7 @@ def _build_plugin_entries(
     library_subpath: str,
     items: Sequence[str],
     paths: Optional[ScoperPaths] = None,
-    expand_home: bool = False,
+    expand_home: Optional[bool] = None,
 ) -> List[Dict[str, object]]:
     if not items:
         return []
@@ -1670,7 +1704,11 @@ def _merge_managed_manifest(
     return True
 
 
-def apply_scope_plan(plan: ScopePlan, approved: bool = False, expand_home: bool = False) -> ScopeApplyResult:
+def apply_scope_plan(
+    plan: ScopePlan,
+    approved: bool = False,
+    expand_home: Optional[bool] = None,
+) -> ScopeApplyResult:
     """Write `.agents/skills.json`, `.agents/plugins.json`, and `.agents/agy-scoper.json` if approved."""
     if not approved:
         return ScopeApplyResult(written=False, skills_json_path=None, plugins_json_path=None)
@@ -2090,7 +2128,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_scope.add_argument("--dry-run", action="store_true")
     p_scope.add_argument("--json", action="store_true", dest="as_json")
-    p_scope.add_argument("--expand-home", action="store_true", help="Write absolute paths instead of ~/...")
+    p_scope.add_argument(
+        "--expand-home",
+        action="store_true",
+        default=None,
+        help="Write absolute paths instead of ~/... (default on Windows)",
+    )
     p_scope.add_argument("--activate", action="store_true", help="Also toggle plugins in config.json (asks separate consent unless --yes).")
 
     p_act = sub.add_parser("activate", help="Enable core + project-matched plugins in config.json and disable others.")
