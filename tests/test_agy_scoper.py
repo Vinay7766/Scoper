@@ -1688,5 +1688,157 @@ class TestWindowsPathSerialization(unittest.TestCase):
             self.assertEqual(len(paths), 2)
 
 
+class TestPhase1BugFixes(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.gemini_dir = self.root / ".gemini"
+        self.paths = agy_scoper.ScoperPaths.from_gemini_dir(self.gemini_dir)
+        self.paths.config_skills_dir.mkdir(parents=True)
+        self.paths.config_plugins_dir.mkdir(parents=True)
+        self.paths.library_skills_dir.mkdir(parents=True)
+        self.paths.library_plugins_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_1_zero_match_rescope_clears_stale_managed_entries_and_cli_output(self) -> None:
+        s = self.paths.library_skills_dir / "py-helper"
+        s.mkdir()
+        (s / "SKILL.md").write_text("---\nname: py-helper\ndescription: Python pyproject helper.\n---\n", encoding="utf-8")
+        s2 = self.paths.library_skills_dir / "rust-helper"
+        s2.mkdir()
+        (s2 / "SKILL.md").write_text("---\nname: rust-helper\ndescription: Rust cargo helper.\n---\n", encoding="utf-8")
+
+        proj = self.root / "proj_stale"
+        proj.mkdir()
+        (proj / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+        (proj / "app.py").write_text("print('python')\n", encoding="utf-8")
+        agents_dir = proj / ".agents"
+        agents_dir.mkdir()
+        (agents_dir / "skills.json").write_text(
+            json.dumps({"entries": [{"path": "./user-custom"}]}),
+            encoding="utf-8",
+        )
+
+        # First scope matches py-helper
+        plan1 = agy_scoper.build_scope_plan(self.paths, proj)
+        self.assertIn("py-helper", plan1.recommended_skills)
+        agy_scoper.apply_scope_plan(plan1, approved=True)
+
+        # Remove project files so re-scope has zero matches
+        (proj / "pyproject.toml").unlink()
+        (proj / "app.py").unlink()
+        (proj / "README.md").write_text("empty\n", encoding="utf-8")
+
+        plan2 = agy_scoper.build_scope_plan(self.paths, proj)
+        self.assertEqual(plan2.recommended_skills, [])
+        res2 = agy_scoper.apply_scope_plan(plan2, approved=True)
+        self.assertTrue(res2.written)
+
+        skills_data = json.loads((agents_dir / "skills.json").read_text(encoding="utf-8"))
+        paths_list = [e["path"] for e in skills_data["entries"]]
+        self.assertEqual(paths_list, ["./user-custom"])
+        state_data = json.loads((agents_dir / "agy-scoper.json").read_text(encoding="utf-8"))
+        self.assertEqual(state_data["recommended_skills"], [])
+
+        # Re-running CLI when nothing changes must not print "Wrote None and None"
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = agy_scoper.main([
+                "scope",
+                "--gemini-dir", str(self.gemini_dir),
+                "--project", str(proj),
+                "--yes",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("Wrote None", buf.getvalue())
+
+    def test_2_no_false_drift_with_extra_extension_tokens(self) -> None:
+        s1 = self.paths.library_skills_dir / "zig-helper"
+        s1.mkdir()
+        (s1 / "SKILL.md").write_text("---\nname: zig-helper\ndescription: Zig build helper.\n---\n", encoding="utf-8")
+        s2 = self.paths.library_skills_dir / "rust-helper"
+        s2.mkdir()
+        (s2 / "SKILL.md").write_text("---\nname: rust-helper\ndescription: Rust cargo helper.\n---\n", encoding="utf-8")
+
+        self.paths.scoper_config_path.write_text(
+            json.dumps({
+                "core_skills": [],
+                "core_plugins": [],
+                "extra_extension_tokens": {".zig": "zig"},
+            }),
+            encoding="utf-8",
+        )
+
+        proj = self.root / "zig_proj"
+        proj.mkdir()
+        (proj / "main.zig").write_text("const std = @import(\"std\");\n", encoding="utf-8")
+
+        plan = agy_scoper.build_scope_plan(self.paths, proj)
+        agy_scoper.apply_scope_plan(plan, approved=True)
+
+        report = agy_scoper.audit_budget(self.paths, project_dir=proj)
+        self.assertFalse(report.scope_drift, f"Unexpected drift: {report.scope_drift_details}")
+
+    def test_3_duplicate_skill_content_differs_flagged_in_preview_and_restored(self) -> None:
+        self.paths.agents_skills_dir.mkdir(parents=True)
+        cfg_sk = self.paths.config_skills_dir / "shared-sk"
+        cfg_sk.mkdir()
+        (cfg_sk / "SKILL.md").write_text("---\nname: shared-sk\ndescription: Config copy.\n---\n", encoding="utf-8")
+        ag_sk = self.paths.agents_skills_dir / "shared-sk"
+        ag_sk.mkdir()
+        (ag_sk / "SKILL.md").write_text("---\nname: shared-sk\ndescription: Customized agents copy.\n---\n", encoding="utf-8")
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261205-120500")
+        preview = agy_scoper.format_consent_preview(plan)
+        self.assertIn("DUPLICATE", preview)
+        self.assertIn("DIFFERENT CONTENT", preview)
+
+        res = agy_scoper.execute_migration(plan, approved=True)
+        self.assertTrue(res.executed)
+        undo_res = agy_scoper.execute_undo(self.paths)
+        self.assertTrue(undo_res.restored)
+        self.assertIn("Customized agents copy", (ag_sk / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_4_first_migration_plugin_preview_explicit_and_preserves_fields(self) -> None:
+        plug = self.paths.config_plugins_dir / "custom-plug"
+        plug.mkdir()
+        (plug / "plugin.json").write_text(
+            json.dumps({"name": "custom-plug", "description": "Custom workflow plugin"}),
+            encoding="utf-8",
+        )
+        (plug / "mcp_config.json").write_text('{"mcpServers": {}}', encoding="utf-8")
+        self.paths.config_json_path.write_text(
+            json.dumps({
+                "plugins": {
+                    "custom-plug": {
+                        "enabled": True,
+                        "installProvenance": {"installedAt": "2026-12-01T00:00:00Z"},
+                    }
+                },
+                "sidecars": {"s": {"enabled": True}},
+                "userSettings": {"theme": "light"},
+            }),
+            encoding="utf-8",
+        )
+
+        plan = agy_scoper.build_migration_plan(self.paths, timestamp="20261205-120600")
+        preview = agy_scoper.format_consent_preview(plan)
+        self.assertIn("No scoper.json exists yet", preview)
+        self.assertIn("mcp_config.json", preview)
+
+        res = agy_scoper.execute_migration(plan, approved=True)
+        self.assertTrue(res.executed)
+        cfg = json.loads(self.paths.config_json_path.read_text(encoding="utf-8"))
+        self.assertFalse(cfg["plugins"]["custom-plug"]["enabled"])
+        self.assertEqual(cfg["plugins"]["custom-plug"]["installProvenance"], {"installedAt": "2026-12-01T00:00:00Z"})
+        self.assertEqual(cfg["sidecars"], {"s": {"enabled": True}})
+        self.assertEqual(cfg["userSettings"], {"theme": "light"})
+
+
 if __name__ == "__main__":
     unittest.main()
