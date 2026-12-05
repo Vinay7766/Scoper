@@ -2036,7 +2036,9 @@ def audit_budget(
                 saved_hash = saved_state.get("fingerprint_sha256")
                 schema_ver = saved_state.get("schema_version", 1)
                 if schema_ver == 2 and isinstance(saved_hash, str) and saved_hash:
-                    current_hash = compute_fingerprint_hash(extract_project_fingerprint(project_dir))
+                    current_hash = compute_fingerprint_hash(
+                        extract_project_fingerprint(project_dir, scoper_config=scoper_cfg)
+                    )
                     if current_hash != saved_hash:
                         scope_drift = True
                         scope_drift_details = "Scope drift detected — re-run `scope` to refresh .agents/ manifests."
