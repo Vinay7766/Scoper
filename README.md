@@ -2,8 +2,8 @@
 
 # Antigravity Project Scoper (`agy-scoper`)
 
-**Minimal, reproducible customization profiles for every Antigravity workspace.**  
-Keep universal tooling global while activating only the stack-relevant skills and plugins each project actually needs — with **zero dependencies** and **1-click `undo`**.
+**Local, project-aware resource manager for Antigravity.**  
+`agy-scoper` helps developers organize reusable AI coding skills, identify relevant skills and installed plugins for individual projects, and configure their Antigravity environment through explicit, reversible commands — with **zero dependencies** and **1-click `undo`**.
 
 [![CI](https://github.com/Vinay7766/Scoper/actions/workflows/ci.yml/badge.svg)](https://github.com/Vinay7766/Scoper/actions/workflows/ci.yml)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
@@ -22,8 +22,8 @@ Installing multiple plugins and skill packs globally forces Antigravity to load 
 
 | | Without `agy-scoper` | With `agy-scoper` |
 | :--- | :--- | :--- |
-| **Global Footprint** | All 50+ skills (`~/.gemini/config/skills/`, `~/.agents/skills/`) & 10+ plugins loaded in every project | Only your chosen universal core stays global (`~/.gemini/scoper.json`, plus optional `extra_global_skill_dirs`) |
-| **Per-Project Context** | Unrelated stacks (Canva, Cloudflare, Figma) eat budget | Only BM25-matched skills/plugins load via `.agents/` |
+| **Global Footprint** | All 50+ skills (`~/.gemini/config/skills/`, `~/.agents/skills/`) & 10+ plugins loaded in every project | Core skills stay global (`~/.gemini/scoper.json`); non-core skills move to `~/.gemini/library/skills/`; non-core plugins are disabled in `config.json` (remaining in `~/.gemini/config/plugins/`) |
+| **Per-Project Context** | Unrelated stacks (Canva, Cloudflare, Figma) eat budget | Explicit `scope` mounts BM25-matched library skills in `.agents/skills.json`; explicit `activate` toggles installed plugins globally in `config.json` |
 | **Existing `.agents/` Files** | Manual JSON editing per repository | Non-destructive merge preserving your custom entries |
 | **Safety** | Risky manual folder moves | Consent preview + SHA-256 verified backup + **1-click `undo`** |
 
@@ -33,14 +33,16 @@ Installing multiple plugins and skill packs globally forces Antigravity to load 
 
 ```mermaid
 flowchart LR
-    A["~/.gemini/config/ (Global)"] -->|"1. migrate (Consent + Backup)"| B["~/.gemini/scoper.json (Universal Core)"]
-    A -->|"Moves stack skills & disables plugins"| C["~/.gemini/library/ (Shared Library)"]
-    D["Project Manifests + PRD.md"] -->|"2. scope (Weighted BM25)"| E[".agents/skills.json & plugins.json"]
-    C -->|"Lightweight include_only pointers"| E
+    A["~/.gemini/config/ (Global)"] -->|"1. migrate (Consent + Backup)"| B["~/.gemini/scoper.json (Core Skills & Plugins)"]
+    A -->|"Moves non-core skills"| C["~/.gemini/library/skills/"]
+    A -->|"Disables non-core plugins"| F["~/.gemini/config/config.json"]
+    D["Project Manifests + Briefs"] -->|"2. scope (Lexical BM25)"| E[".agents/skills.json"]
+    C -->|"include_only pointers"| E
+    D -->|"3. activate (Explicit)"| F
 ```
 
 - **Live Discovery & User-Extensible Heuristics:** Discovery is live and the skill/plugin catalog is never hardcoded; two small heuristic tables (workflow terms and file-extension languages) are user-extensible via `~/.gemini/scoper.json` (`extra_core_terms`, `extra_extension_tokens`).
-- **Weighted Fingerprinting & Stdlib BM25:** Combines project manifests (`package.json`, `pubspec.yaml`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `firebase.json`, `wrangler.*`), language extensions, directory names, and briefs (`PRD.md`, `README.md`, `ARCHITECTURE.md`) with dependency-free stemming and BM25 ranking.
+- **Lexical/BM25 Matching (Not Semantic AI):** Combines project manifests (`package.json`, `pubspec.yaml`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `firebase.json`, `wrangler.*`), language extensions, directory names, and briefs (`PRD.md`, `README.md`, `ARCHITECTURE.md`) with dependency-free stemming and lexical BM25 ranking.
 - **Non-Destructive Merging & Drift Detection:** Preserves user-authored `.agents/` entries, backs up existing files to `.agents/.agy-scoper-backup/`, and tracks structural fingerprint hashes in `.agents/agy-scoper.json` so `status` warns when your stack changes.
 
 ---
@@ -128,9 +130,12 @@ Evaluated on a synthetic 20-skill / 6-plugin fixture (`python tests/eval_scope.p
 - See [SECURITY.md](SECURITY.md) for full details.
 
 ## Product Boundaries & Known Limitations
+- **Skills Migrated, Plugins Toggled in Place:** `migrate` moves non-core skills into `~/.gemini/library/skills/`, while installed plugins remain in `~/.gemini/config/plugins/` and are enabled/disabled via `~/.gemini/config/config.json`.
+- **Explicit or Agent-Assisted Activation (Not Automatic):** Project scoping (`scope`) and plugin toggling (`activate`) require an explicit CLI command or agent action; `agy-scoper` does not automatically detect project switches.
+- **Single Global `config.json`:** Because `activate` writes to `~/.gemini/config/config.json`, running `activate` in Project A toggles plugins globally and can affect multiple open projects.
+- **Lexical/BM25 Selection:** Matching is purely lexical (BM25 over extracted project tokens and skill/plugin metadata), not semantic AI understanding.
 - **New Conversation Reload:** Antigravity only reloads `.agents/skills.json` and `config.json` at the start of a new conversation (for the current conversation, [SKILL.md](skills/agy-scoper/SKILL.md) instructs the agent to read newly scoped `SKILL.md` files directly via `read_file`).
-- **Single Global `config.json`:** Because `activate` writes to `~/.gemini/config/config.json`, running `activate` in Project A toggles plugins globally; avoid running conflicting `activate` profiles across simultaneously open projects.
-- **Standalone Global MCP Servers:** MCP servers configured outside plugins (e.g., global `mcp_config.json`) remain global; `agy-scoper` only toggles plugins in `config.json`.
+- **Not Currently Managed:** Standalone global MCP servers (outside plugins), complete Rules management, and runtime token optimization are not currently implemented.
 - **Budget Estimates:** `status` / `audit` estimates character/token load from skill/plugin metadata (configurable via `"budget_chars"` in `~/.gemini/scoper.json`); actual prompt size and eviction depend on Antigravity.
 
 <details>
