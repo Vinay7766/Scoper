@@ -596,11 +596,31 @@ def format_consent_preview(plan: MigrationPlan) -> str:
     lines.extend(f"  [KEEP] {p.dir_name}" for p in c.core_plugins)
     lines.append("")
     lines.append(f"Stack/Domain plugins to disable in config.json ({len(c.library_plugins)}):")
-    lines.extend(f"  [DISABLE] {p.dir_name}" for p in c.library_plugins)
+    if not c.from_user_config and c.library_plugins:
+        lines.append(
+            "  NOTE: No scoper.json exists yet; all non-agy-scoper plugins default to disabled in config.json "
+            "(disabling their MCP servers, tools, and skills globally) unless kept with --keep-plugin <name>."
+        )
+    for p in c.library_plugins:
+        mcp_note = " (has mcp_config.json)" if (p.path / "mcp_config.json").is_file() else ""
+        lines.append(f"  [DISABLE] {p.dir_name}{mcp_note}")
     if c.duplicate_skills:
+        primary_by_name = {s.dir_name: s for s in (*c.core_skills, *c.library_skills)}
         lines.append("")
         lines.append(f"Duplicate global skill copies to archive & remove ({len(c.duplicate_skills)}):")
-        lines.extend(f"  [DUPLICATE] {d.dir_name} ({d.path.parent})" for d in c.duplicate_skills)
+        for d in c.duplicate_skills:
+            primary = primary_by_name.get(d.dir_name)
+            differs = primary is not None and _hash_dir_digest(d.path) != _hash_dir_digest(primary.path)
+            if differs and primary is not None:
+                lines.append(
+                    f"  [DUPLICATE - DIFFERENT CONTENT!] {d.dir_name} ({d.path.parent}) "
+                    f"— archived to backups/duplicates/ before removal; primary in {primary.path.parent}"
+                )
+            else:
+                lines.append(
+                    f"  [DUPLICATE - identical content] {d.dir_name} ({d.path.parent}) "
+                    "— archived to backups/duplicates/ before removal"
+                )
     return "\n".join(lines)
 
 
