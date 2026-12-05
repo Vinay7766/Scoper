@@ -1686,17 +1686,19 @@ def _merge_managed_manifest(
         existing_entries = data.get("entries", [])
         if not isinstance(existing_entries, list):
             raise RuntimeError(f"{manifest_path} 'entries' must be a list; refusing to overwrite it.")
-        if not managed_entries:
-            return False
-
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(manifest_path, backup_dir / f"{manifest_path.name}.{timestamp}.bak")
 
         preserved = [
             e for e in existing_entries
             if not (isinstance(e, dict) and e.get("_managed_by") == "agy-scoper")
         ]
-        data["entries"] = preserved + managed_entries
+        new_entries = preserved + managed_entries
+        if new_entries == existing_entries:
+            return False
+
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(manifest_path, backup_dir / f"{manifest_path.name}.{timestamp}.bak")
+
+        data["entries"] = new_entries
         _atomic_write_text(manifest_path, json.dumps(data, indent=2) + "\n")
         return True
 
@@ -2217,7 +2219,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("Scope cancelled. No workspace files were written.")
             return 1
         res = apply_scope_plan(plan, approved=True, expand_home=args.expand_home)
-        print(f"Wrote {res.skills_json_path} and {res.plugins_json_path}")
+        written_paths = [str(p) for p in (res.skills_json_path, res.plugins_json_path) if p is not None]
+        if written_paths:
+            print("Wrote " + " and ".join(written_paths))
+        else:
+            print("No changes to .agents/skills.json or .agents/plugins.json (up to date).")
         if args.activate:
             act_plan = build_activate_plan(paths, project_dir)
             print(format_activate_preview(act_plan))
