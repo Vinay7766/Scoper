@@ -22,9 +22,8 @@ jobs:
         python-version: [ "3.11", "3.12", "3.13" ]
 
     steps:
-      - name: Checkout repository (SHA-256 compatible)
-        shell: bash
-        run: git clone --depth 1 --branch "${{ github.ref_name }}" "https://github.com/${{ github.repository }}.git" .
+      - name: Checkout repository
+        uses: actions/checkout@v4
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
